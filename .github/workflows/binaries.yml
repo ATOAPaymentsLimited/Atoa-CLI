@@ -524,14 +524,15 @@ jobs:
             [ "$served" = "$TAG" ] || { echo "::error::$CLI_DOWNLOADS_URL/latest/VERSION says '$served', expected $TAG"; exit 1; }
           fi
 
-  # Runs every installer case against the release just published, on every supported OS.
+  # Runs the installer cases against the release just published (checks.yml skips its lint jobs here).
   installer-tests:
     needs: [release, publish-downloads]
     if: ${{ !cancelled() && needs.release.result == 'success' && needs.publish-downloads.result != 'failure' }}
     permissions:
       contents: read
       attestations: read
-    uses: $/.github/workflows/installer-tests.yml # $/ = this repo at the running commit
+      pull-requests: read # checks.yml asks for it; only used on pull requests
+    uses: $/.github/workflows/checks.yml # $/ = this repo at the running commit
     with:
       tag: ${{ github.ref_name }}
       base-url: ${{ needs.publish-downloads.result == 'success' && 'https://cli.atoa.me' || '' }}

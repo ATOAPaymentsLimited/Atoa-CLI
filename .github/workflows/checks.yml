@@ -1,20 +1,35 @@
-# Runs the installer test cases (test/installers, BUD-219 P1-P15 and N1-N19) on every OS
-# and shell the installers support.
-# - Pull requests that change an installer or the tests: the changed installers against a
-#   localhost copy of the newest release with signed checksums and installers (rc included).
-# - After a release (called by binaries.yml): that release's own installers and assets.
-#   P1-P6 install from base-url (cli.atoa.me) when given; every other case, including the
-#   tampered N sets, runs against fixtures built locally from the release's files.
-# Each leg lists the cases it must run (REQUIRE / -Require); a skipped required case fails.
+# Checks for everything that controls a release and what customers run to install it.
+# - Lint (pull requests and pushes to develop/main that touch the pipeline, installers or
+#   dependencies): actionlint and zizmor on the workflows, shellcheck and PSScriptAnalyzer on
+#   the installers, and pkg resolved from package-lock.json.
+# - Installer tests (test/installers, BUD-219 P1-P15 and N1-N19) on the most used platforms:
+#   Windows (PowerShell 5.1 and 7), macOS on Apple silicon, Ubuntu, and Alpine for musl and
+#   agent sandboxes. Every binary, including arm64 and Intel, is still launched on its own
+#   runner by the smoke test in binaries.yml.
+#   - Pull requests that change an installer or its tests: the changed installers against a
+#     localhost copy of the newest release with signed checksums and installers (rc included).
+#   - After a release (binaries.yml calls this with its tag): that release's own installers
+#     and assets. P1-P6 install from base-url (cli.atoa.me) when given; every other case,
+#     including the tampered N sets, runs against fixtures built from the release's files.
+#   Each leg lists the cases it must run (REQUIRE / -Require); a skipped required case fails.
 
-name: Installer tests
+name: Checks
 
 on:
   pull_request:
     paths:
+      - '.github/**'
       - 'scripts/install.*'
       - 'test/installers/**'
-      - '.github/workflows/installer-tests.yml'
+      - 'package.json'
+      - 'package-lock.json'
+  push:
+    branches: [develop, main]
+    paths:
+      - '.github/**'
+      - 'scripts/install.*'
+      - 'package.json'
+      - 'package-lock.json'
   workflow_call:
     inputs:
       tag:
@@ -31,24 +46,110 @@ permissions:
   contents: read
 
 # Every action below is pinned to a full commit SHA (the version is in the trailing comment),
-# and the container images to a digest. A tag can be moved by whoever controls that repo, so
-# only the exact reviewed code may run. Dependabot (.github/dependabot.yml) opens a PR when a
-# newer action version is out.
+# and the lint and container images to a digest. A tag can be moved by whoever controls that
+# repo, so only the exact reviewed code may run. Dependabot (.github/dependabot.yml) opens a
+# PR when a newer action version is out.
 jobs:
+  workflows:
+    name: actionlint + zizmor
+    if: inputs.tag == '' # lint runs on pull requests and pushes, not on release calls
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+
+      # actionlint 1.7.12 predates GitHub's `uses: $/...` same-repository syntax (July 2026)
+      # and reports it as a malformed reusable workflow call. Only that message is ignored;
+      # drop the -ignore once a Dependabot-bumped actionlint understands `$/`.
+      - name: actionlint
+        # rhysd/actionlint 1.7.12
+        run: >
+          docker run --rm -v "$PWD:/repo" -w /repo
+          rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          -color
+          -ignore 'reusable workflow call "\$/\.github/workflows/[^"]+" at "uses" is not following the format'
+
+      - name: zizmor
+        # zizmorcore/zizmor 1.33.1
+        run: >
+          docker run --rm -v "$PWD:/repo" -w /repo
+          ghcr.io/zizmorcore/zizmor@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516
+          --offline --no-progress --format github .github/workflows
+
+  installer-lint:
+    name: shellcheck + PSScriptAnalyzer
+    if: inputs.tag == '' # lint runs on pull requests and pushes, not on release calls
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+
+      - name: shellcheck install.sh
+        run: shellcheck scripts/install.sh
+
+      # Errors fail the job. The Write-Host warnings are deliberate: the installer
+      # prints to the host so nothing it says ends up in the caller's pipeline.
+      - name: PSScriptAnalyzer install.ps1
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.22.0 -Scope CurrentUser -Force
+          $findings = Invoke-ScriptAnalyzer -Path scripts/install.ps1 -Severity Error, ParseError
+          $findings | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
+          if ($findings) { throw "PSScriptAnalyzer found $(@($findings).Count) error(s) in scripts/install.ps1" }
+
+  lockfile:
+    name: pkg from the lockfile
+    if: inputs.tag == '' # lint runs on pull requests and pushes, not on release calls
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          package-manager-cache: false # never restore a cache into a signing/publishing build
+          node-version: '24'
+
+      # npm ci fails if package.json and package-lock.json disagree; --no-install fails if
+      # pkg isn't in the lockfile instead of quietly downloading whatever is latest.
+      - name: pkg resolves from package-lock.json
+        run: |
+          npm ci --ignore-scripts
+          locked="$(node -p "require('./package-lock.json').packages['node_modules/@yao-pkg/pkg'].version")"
+          declared="$(node -p "require('./package.json').devDependencies['@yao-pkg/pkg']")"
+          [ "$locked" = "$declared" ] || { echo "::error::package-lock.json has @yao-pkg/pkg $locked, package.json pins $declared"; exit 1; }
+          npx --no-install pkg --version
+
   release:
     name: Pick the release
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # list the pull request's changed files
     outputs:
       tag: ${{ steps.pick.outputs.tag }}
     steps:
-      # Pull requests: the newest published release with signed checksums and installers.
+      # Release calls test their own tag. Pull requests test the newest published release
+      # with signed checksums and installers, and only when they change an installer, its
+      # tests or this workflow; anything else (e.g. a dependency bump) skips the matrix.
       - id: pick
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
+          PR: ${{ github.event.pull_request.number }}
         run: |
           if [ -z "$TAG" ]; then
+            [ -n "$PR" ] || exit 0
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' \
+              | grep -qE '^(scripts/install\.|test/installers/|\.github/workflows/checks\.yml$)' || exit 0
             TAG="$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '[.[] | select(.draft | not)
               | select(any(.assets[]; .name == "SHA256SUMS.asc") and any(.assets[]; .name == "install.sh"))][0].tag_name // empty')"
             [ -n "$TAG" ] || { echo "::error::No published release with SHA256SUMS.asc and install.sh to test against. Push an rc tag first."; exit 1; }
@@ -57,6 +158,7 @@ jobs:
 
   native:
     needs: release
+    if: needs.release.outputs.tag != ''
     name: ${{ matrix.os }} ${{ matrix.shell }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -69,18 +171,10 @@ jobs:
         # shell: the PowerShell that runs install.ps1. run-cases.sh runs install.sh under
         # every installed shell (zsh, bash, fish, sh) itself.
         include:
-          - { os: windows-2022, shell: powershell, asset: atoa-windows-x64.zip }
-          - { os: windows-2022, shell: pwsh, asset: atoa-windows-x64.zip }
-          - { os: windows-2025, shell: powershell, asset: atoa-windows-x64.zip }
-          - { os: windows-2025, shell: pwsh, asset: atoa-windows-x64.zip }
-          - { os: windows-11-arm, shell: powershell, asset: atoa-windows-x64.zip }
-          - { os: windows-11-arm, shell: pwsh, asset: atoa-windows-x64.zip }
-          - { os: macos-15, asset: atoa-darwin-arm64.tar.gz }
-          - { os: macos-26, asset: atoa-darwin-arm64.tar.gz }
-          - { os: macos-15-intel, asset: atoa-darwin-x64.tar.gz }
-          - { os: ubuntu-22.04, asset: atoa-linux-x64.tar.gz }
-          - { os: ubuntu-24.04, asset: atoa-linux-x64.tar.gz }
-          - { os: ubuntu-24.04-arm, asset: atoa-linux-arm64.tar.gz }
+          - { os: windows-latest, shell: powershell, asset: atoa-windows-x64.zip }
+          - { os: windows-latest, shell: pwsh, asset: atoa-windows-x64.zip }
+          - { os: macos-latest, asset: atoa-darwin-arm64.tar.gz }
+          - { os: ubuntu-latest, asset: atoa-linux-x64.tar.gz }
     env:
       TAG: ${{ needs.release.outputs.tag }}
       BASE_URL: ${{ inputs.base-url }}
@@ -140,32 +234,18 @@ jobs:
 
   containers:
     needs: release
+    if: needs.release.outputs.tag != ''
     name: ${{ matrix.name }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         # Images pinned by digest (the tag is the name). e2fsprogs gives root chattr +i for N13.
         include:
-          - name: alpine:3.20
-            image: alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
-            deps: apk add -q curl gnupg e2fsprogs-extra
           - name: alpine:latest
             image: alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
             deps: apk add -q curl gnupg e2fsprogs-extra
-          - name: debian:12
-            image: debian@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
-            deps: apt-get update -qq && apt-get install -qq -y curl gnupg ca-certificates > /dev/null
-          - name: fedora:latest
-            image: fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
-            deps: dnf install -q -y tar gzip gnupg2 e2fsprogs
-          - name: amazonlinux:2023
-            image: amazonlinux@sha256:edd3297df7d444ab9a7896b763d5305d4bab57d2fb3943e831c1713b97d32d9d
-            deps: dnf install -q -y tar gzip e2fsprogs
-          - name: rockylinux:9
-            image: rockylinux@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4
-            deps: dnf install -q -y tar gzip gnupg2 e2fsprogs
     env:
       TAG: ${{ needs.release.outputs.tag }}
       BASE_URL: ${{ inputs.base-url }}
