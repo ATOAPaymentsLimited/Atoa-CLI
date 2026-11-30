@@ -1,0 +1,205 @@
+# Runs the installer test cases (test/installers, BUD-219 P1-P15 and N1-N19) on every OS
+# and shell the installers support.
+# - Pull requests that change an installer or the tests: the changed installers against a
+#   localhost copy of the newest release with signed checksums and installers (rc included).
+# - After a release (called by binaries.yml): that release's own installers and assets.
+#   P1-P6 install from base-url (cli.atoa.me) when given; every other case, including the
+#   tampered N sets, runs against fixtures built locally from the release's files.
+# Each leg lists the cases it must run (REQUIRE / -Require); a skipped required case fails.
+
+name: Installer tests
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/install.*'
+      - 'test/installers/**'
+      - '.github/workflows/installer-tests.yml'
+  workflow_call:
+    inputs:
+      tag:
+        description: Release to test
+        required: true
+        type: string
+      base-url:
+        description: Where P1-P6 install from; empty means the localhost copy of the release
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+# Every action below is pinned to a full commit SHA (the version is in the trailing comment),
+# and the container images to a digest. A tag can be moved by whoever controls that repo, so
+# only the exact reviewed code may run. Dependabot (.github/dependabot.yml) opens a PR when a
+# newer action version is out.
+jobs:
+  release:
+    name: Pick the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+    steps:
+      # Pull requests: the newest published release with signed checksums and installers.
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -z "$TAG" ]; then
+            TAG="$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '[.[] | select(.draft | not)
+              | select(any(.assets[]; .name == "SHA256SUMS.asc") and any(.assets[]; .name == "install.sh"))][0].tag_name // empty')"
+            [ -n "$TAG" ] || { echo "::error::No published release with SHA256SUMS.asc and install.sh to test against. Push an rc tag first."; exit 1; }
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  native:
+    needs: release
+    name: ${{ matrix.os }} ${{ matrix.shell }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      attestations: read # P7: gh attestation verify on the installed binary
+    strategy:
+      fail-fast: false
+      matrix:
+        # shell: the PowerShell that runs install.ps1. run-cases.sh runs install.sh under
+        # every installed shell (zsh, bash, fish, sh) itself.
+        include:
+          - { os: windows-2022, shell: powershell, asset: atoa-windows-x64.zip }
+          - { os: windows-2022, shell: pwsh, asset: atoa-windows-x64.zip }
+          - { os: windows-2025, shell: powershell, asset: atoa-windows-x64.zip }
+          - { os: windows-2025, shell: pwsh, asset: atoa-windows-x64.zip }
+          - { os: windows-11-arm, shell: powershell, asset: atoa-windows-x64.zip }
+          - { os: windows-11-arm, shell: pwsh, asset: atoa-windows-x64.zip }
+          - { os: macos-15, asset: atoa-darwin-arm64.tar.gz }
+          - { os: macos-26, asset: atoa-darwin-arm64.tar.gz }
+          - { os: macos-15-intel, asset: atoa-darwin-x64.tar.gz }
+          - { os: ubuntu-22.04, asset: atoa-linux-x64.tar.gz }
+          - { os: ubuntu-24.04, asset: atoa-linux-x64.tar.gz }
+          - { os: ubuntu-24.04-arm, asset: atoa-linux-arm64.tar.gz }
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      BASE_URL: ${{ inputs.base-url }}
+      ASSET: ${{ matrix.asset }}
+      CASE_SHELL: ${{ matrix.shell }}
+      FROM_PR: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+
+      # A pull request tests its own installers; a release run tests the ones it published.
+      - name: Build fixtures
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$RUNNER_OS" = macOS ] && ! command -v gpg > /dev/null; then brew install --quiet gnupg; fi
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/release" \
+            -p "$ASSET" -p 'SHA256SUMS*' -p atoa-release-signing-key.asc -p 'install.*'
+          if [ "$FROM_PR" = true ]; then
+            sh test/installers/make-fixtures.sh "$TAG" "$RUNNER_TEMP/release" "$RUNNER_TEMP/fixtures" scripts
+          else
+            sh test/installers/make-fixtures.sh "$TAG" "$RUNNER_TEMP/release" "$RUNNER_TEMP/fixtures"
+          fi
+
+      - name: Run install.sh cases
+        if: runner.os != 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }} # P7
+          REQUIRE: all
+        run: |
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/fixtures" > /dev/null 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fsS -o /dev/null http://127.0.0.1:8080/second-version && break; sleep 1; done
+          export FIXTURES=http://127.0.0.1:8080 BASE="$BASE_URL"
+          sh test/installers/run-cases.sh
+
+      - name: Run install.ps1 cases
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }} # P7
+        run: |
+          $fixtureDir = Join-Path $env:RUNNER_TEMP 'fixtures'
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8080', '--bind', '127.0.0.1', '--directory', $fixtureDir -PassThru -WindowStyle Hidden
+          try {
+            $fixtures = 'http://127.0.0.1:8080'
+            foreach ($attempt in 1..10) {
+              try { Invoke-WebRequest "$fixtures/second-version" -UseBasicParsing | Out-Null; break } catch { Start-Sleep -Seconds 1 }
+            }
+            & test/installers/run-cases.ps1 -Fixtures $fixtures -FixtureDir $fixtureDir -Tag $env:TAG -Base $env:BASE_URL -Shell $env:CASE_SHELL -Require all
+          } finally {
+            Stop-Process -Id $server.Id -Force
+          }
+
+  containers:
+    needs: release
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Images pinned by digest (the tag is the name). e2fsprogs gives root chattr +i for N13.
+        include:
+          - name: alpine:3.20
+            image: alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+            deps: apk add -q curl gnupg e2fsprogs-extra
+          - name: alpine:latest
+            image: alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+            deps: apk add -q curl gnupg e2fsprogs-extra
+          - name: debian:12
+            image: debian@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+            deps: apt-get update -qq && apt-get install -qq -y curl gnupg ca-certificates > /dev/null
+          - name: fedora:latest
+            image: fedora@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c
+            deps: dnf install -q -y tar gzip gnupg2 e2fsprogs
+          - name: amazonlinux:2023
+            image: amazonlinux@sha256:edd3297df7d444ab9a7896b763d5305d4bab57d2fb3943e831c1713b97d32d9d
+            deps: dnf install -q -y tar gzip e2fsprogs
+          - name: rockylinux:9
+            image: rockylinux@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4
+            deps: dnf install -q -y tar gzip gnupg2 e2fsprogs
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      BASE_URL: ${{ inputs.base-url }}
+      IMAGE: ${{ matrix.image }}
+      DEPS: ${{ matrix.deps }}
+      FROM_PR: ${{ github.event_name == 'pull_request' }}
+      # Everything except P7 (no gh or token in the container) and N8 (macOS only).
+      REQUIRE: P1 P2 P3 P4 P5 P6 P11 P12 P13 P14 P15 N1 N2 N3 N4 N9 N10 N11 N12 N13 N16 N18 N19
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+
+      - name: Build fixtures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/release" \
+            -p atoa-linux-x64.tar.gz -p 'SHA256SUMS*' -p atoa-release-signing-key.asc -p 'install.*'
+          if [ "$FROM_PR" = true ]; then
+            sh test/installers/make-fixtures.sh "$TAG" "$RUNNER_TEMP/release" "$RUNNER_TEMP/fixtures" scripts
+          else
+            sh test/installers/make-fixtures.sh "$TAG" "$RUNNER_TEMP/release" "$RUNNER_TEMP/fixtures"
+          fi
+
+      # The fixture server runs on the runner; --network host lets the container reach it on
+      # 127.0.0.1, the only plain-HTTP address the installer accepts. LINUX_IMMUTABLE lets
+      # root mark the existing install immutable for N13.
+      - name: Run install.sh cases in ${{ matrix.name }}
+        run: |
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/fixtures" > /dev/null 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fsS -o /dev/null http://127.0.0.1:8080/second-version && break; sleep 1; done
+          docker run --rm --network host --cap-add LINUX_IMMUTABLE -v "$PWD/test/installers:/tests:ro" \
+            -e TAG -e REQUIRE -e DEPS -e FIXTURES=http://127.0.0.1:8080 -e BASE="$BASE_URL" "$IMAGE" \
+            sh -c 'eval "$DEPS" && sh /tests/run-cases.sh'

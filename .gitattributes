@@ -1,0 +1,4 @@
+# Scripts run on Windows runners too, where git checks out with autocrlf=true; a CR at the
+# end of a line breaks sh (set -eu\r) and the installer stamping in make-fixtures.sh.
+*.sh text eol=lf
+*.ps1 text eol=lf
