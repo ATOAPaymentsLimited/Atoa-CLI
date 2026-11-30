@@ -1,0 +1,102 @@
+# Lints what controls the release pipeline and the installers customers run:
+# - actionlint: workflow syntax and expression errors
+# - zizmor: workflow security (unpinned actions, template injection, excessive
+#   permissions, credential persistence, cache poisoning)
+# - shellcheck / PSScriptAnalyzer: scripts/install.sh and scripts/install.ps1
+# - pkg comes from package-lock.json, never a floating download
+
+name: Workflow security
+
+on:
+  pull_request:
+    paths:
+      - '.github/**'
+      - 'scripts/install.*'
+      - 'package.json'
+      - 'package-lock.json'
+  push:
+    branches: [develop, main]
+    paths:
+      - '.github/**'
+      - 'scripts/install.*'
+      - 'package.json'
+      - 'package-lock.json'
+
+permissions:
+  contents: read
+
+# Every action and reusable workflow below is pinned to a full commit SHA (the version is
+# in the trailing comment), and the lint images to a digest. A tag can be moved by whoever
+# controls that repo, so only the exact reviewed code may run. Dependabot
+# (.github/dependabot.yml) opens a PR when a newer action version is out.
+jobs:
+  workflows:
+    name: actionlint + zizmor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+
+      # actionlint 1.7.12 predates GitHub's `uses: $/...` same-repository syntax (July 2026)
+      # and reports it as a malformed reusable workflow call. Only that message is ignored;
+      # drop the -ignore once a Dependabot-bumped actionlint understands `$/`.
+      - name: actionlint
+        # rhysd/actionlint 1.7.12
+        run: >
+          docker run --rm -v "$PWD:/repo" -w /repo
+          rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          -color
+          -ignore 'reusable workflow call "\$/\.github/workflows/[^"]+" at "uses" is not following the format'
+
+      - name: zizmor
+        # zizmorcore/zizmor 1.33.1
+        run: >
+          docker run --rm -v "$PWD:/repo" -w /repo
+          ghcr.io/zizmorcore/zizmor@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516
+          --offline --no-progress --format github .github/workflows
+
+  installers:
+    name: shellcheck + PSScriptAnalyzer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+
+      - name: shellcheck install.sh
+        run: shellcheck scripts/install.sh
+
+      # Errors fail the job. The Write-Host warnings are deliberate: the installer
+      # prints to the host so nothing it says ends up in the caller's pipeline.
+      - name: PSScriptAnalyzer install.ps1
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.22.0 -Scope CurrentUser -Force
+          $findings = Invoke-ScriptAnalyzer -Path scripts/install.ps1 -Severity Error, ParseError
+          $findings | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
+          if ($findings) { throw "PSScriptAnalyzer found $(@($findings).Count) error(s) in scripts/install.ps1" }
+
+  lockfile:
+    name: pkg from the lockfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          package-manager-cache: false # never restore a cache into a signing/publishing build
+          node-version: '24'
+
+      # npm ci fails if package.json and package-lock.json disagree; --no-install fails if
+      # pkg isn't in the lockfile instead of quietly downloading whatever is latest.
+      - name: pkg resolves from package-lock.json
+        run: |
+          npm ci --ignore-scripts
+          locked="$(node -p "require('./package-lock.json').packages['node_modules/@yao-pkg/pkg'].version")"
+          declared="$(node -p "require('./package.json').devDependencies['@yao-pkg/pkg']")"
+          [ "$locked" = "$declared" ] || { echo "::error::package-lock.json has @yao-pkg/pkg $locked, package.json pins $declared"; exit 1; }
+          npx --no-install pkg --version
