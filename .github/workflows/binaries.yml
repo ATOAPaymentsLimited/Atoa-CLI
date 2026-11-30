@@ -41,7 +41,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PKG_VERSION: 6.26.1
   CLI_DOWNLOADS_URL: https://cli.atoa.me
 
 jobs:
@@ -83,10 +82,22 @@ jobs:
 
       - run: npm ci
 
+      # Runtime dependencies are bundled into the binary, so a known high/critical
+      # advisory in any of them fails the build.
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev --audit-level=high
+
       - run: npm run build
 
+      # Credentials or a dev/UAT/staging/local host baked into the bundle fail the build.
+      - name: Scan the bundle
+        run: node scripts/scan-bundle.mjs
+
+      # pkg comes from package-lock.json (installed by npm ci), never a fresh download.
+      # Packaging from the entry file (not ".") keeps the project's package.json and the
+      # dist sourcemaps out of the binary; bin/atoa.js requires dist/ directly.
       - name: Package binary
-        run: npx --yes "@yao-pkg/pkg@$PKG_VERSION" . --targets ${{ matrix.target }} --output "dist/bin/${{ matrix.bin }}"
+        run: npx --no-install pkg bin/atoa.js --targets ${{ matrix.target }} --output "dist/bin/${{ matrix.bin }}"
 
       - name: Import Apple signing certificate
         if: runner.os == 'macOS'
