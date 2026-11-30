@@ -2,8 +2,8 @@
 # - Lint (pull requests that touch the workflows or installers): actionlint and zizmor on
 #   the workflows, shellcheck and PSScriptAnalyzer on the installers.
 # - Installer tests (test/installers, BUD-219 P1-P15 and N1-N19) on the most used platforms:
-#   Windows (PowerShell 5.1 and 7), macOS on Apple silicon, Ubuntu, and Alpine for musl and
-#   agent sandboxes. Every binary, including arm64 and Intel, is still launched on its own
+#   Windows (PowerShell 5.1 and 7), macOS on Apple silicon, Ubuntu, and Alpine (a container
+#   on the Ubuntu runner) for musl and agent sandboxes. Every binary, including arm64 and Intel, is still launched on its own
 #   runner by the smoke test in binaries.yml.
 #   - Pull requests that change an installer or its tests: the changed installers against a
 #     localhost copy of the newest release with signed checksums and installers (rc included).
@@ -40,8 +40,8 @@ permissions:
 # repo, so only the exact reviewed code may run. To update one, bump the SHA (or digest) and
 # its version comment together, by hand.
 jobs:
-  workflows:
-    name: actionlint + zizmor
+  lint:
+    name: Lint workflows and installers
     if: inputs.tag == '' # lint runs on pull requests, not on release calls
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -67,16 +67,6 @@ jobs:
           docker run --rm -v "$PWD:/repo" -w /repo
           ghcr.io/zizmorcore/zizmor@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516
           --offline --no-progress --format github .github/workflows
-
-  installer-lint:
-    name: shellcheck + PSScriptAnalyzer
-    if: inputs.tag == '' # lint runs on pull requests, not on release calls
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false # nothing here pushes; keep the token out of .git/config
 
       - name: shellcheck install.sh
         run: shellcheck scripts/install.sh
@@ -126,7 +116,7 @@ jobs:
     if: needs.release.outputs.tag != ''
     name: ${{ matrix.os }} ${{ matrix.shell }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
       attestations: read # P7: gh attestation verify on the installed binary
@@ -166,18 +156,35 @@ jobs:
             sh test/installers/make-fixtures.sh "$TAG" "$RUNNER_TEMP/release" "$RUNNER_TEMP/fixtures"
           fi
 
+      # Serves the fixtures on 127.0.0.1, the only plain-HTTP address the installers accept.
+      # It keeps running for the rest of the job; the runner stops it at the end.
+      - name: Start the fixture server
+        if: runner.os != 'Windows'
+        run: |
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/fixtures" > /dev/null 2>&1 &
+          for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fsS -o /dev/null http://127.0.0.1:8080/second-version && break; sleep 1; done
+
       - name: Run install.sh cases
         if: runner.os != 'Windows'
         env:
           GH_TOKEN: ${{ github.token }} # P7
           REQUIRE: all
+          FIXTURES: http://127.0.0.1:8080
+        run: BASE="$BASE_URL" sh test/installers/run-cases.sh
+
+      # Alpine (musl, BusyBox ash; common in agent sandboxes) on the Ubuntu runner.
+      # --network host reaches the fixture server; LINUX_IMMUTABLE lets root mark the
+      # existing install immutable for N13. Everything except P7 (no gh or token in the
+      # container) and N8 (macOS only) is required.
+      - name: Run install.sh cases in alpine:latest
+        if: runner.os == 'Linux'
+        env:
+          IMAGE: alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf # alpine:latest
+          REQUIRE: P1 P2 P3 P4 P5 P6 P11 P12 P13 P14 P15 N1 N2 N3 N4 N9 N10 N11 N12 N13 N16 N18 N19
         run: |
-          python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/fixtures" > /dev/null 2>&1 &
-          server=$!
-          trap 'kill "$server"' EXIT
-          for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fsS -o /dev/null http://127.0.0.1:8080/second-version && break; sleep 1; done
-          export FIXTURES=http://127.0.0.1:8080 BASE="$BASE_URL"
-          sh test/installers/run-cases.sh
+          docker run --rm --network host --cap-add LINUX_IMMUTABLE -v "$PWD/test/installers:/tests:ro" \
+            -e TAG -e REQUIRE -e FIXTURES=http://127.0.0.1:8080 -e BASE="$BASE_URL" "$IMAGE" \
+            sh -c 'apk add -q curl gnupg e2fsprogs-extra && sh /tests/run-cases.sh'
 
       - name: Run install.ps1 cases
         if: runner.os == 'Windows'
@@ -196,55 +203,3 @@ jobs:
           } finally {
             Stop-Process -Id $server.Id -Force
           }
-
-  containers:
-    needs: release
-    if: needs.release.outputs.tag != ''
-    name: ${{ matrix.name }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # Images pinned by digest (the tag is the name). e2fsprogs gives root chattr +i for N13.
-        include:
-          - name: alpine:latest
-            image: alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
-            deps: apk add -q curl gnupg e2fsprogs-extra
-    env:
-      TAG: ${{ needs.release.outputs.tag }}
-      BASE_URL: ${{ inputs.base-url }}
-      IMAGE: ${{ matrix.image }}
-      DEPS: ${{ matrix.deps }}
-      FROM_PR: ${{ github.event_name == 'pull_request' }}
-      # Everything except P7 (no gh or token in the container) and N8 (macOS only).
-      REQUIRE: P1 P2 P3 P4 P5 P6 P11 P12 P13 P14 P15 N1 N2 N3 N4 N9 N10 N11 N12 N13 N16 N18 N19
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false # nothing here pushes; keep the token out of .git/config
-
-      - name: Build fixtures
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/release" \
-            -p atoa-linux-x64.tar.gz -p 'SHA256SUMS*' -p atoa-release-signing-key.asc -p 'install.*'
-          if [ "$FROM_PR" = true ]; then
-            sh test/installers/make-fixtures.sh "$TAG" "$RUNNER_TEMP/release" "$RUNNER_TEMP/fixtures" scripts
-          else
-            sh test/installers/make-fixtures.sh "$TAG" "$RUNNER_TEMP/release" "$RUNNER_TEMP/fixtures"
-          fi
-
-      # The fixture server runs on the runner; --network host lets the container reach it on
-      # 127.0.0.1, the only plain-HTTP address the installer accepts. LINUX_IMMUTABLE lets
-      # root mark the existing install immutable for N13.
-      - name: Run install.sh cases in ${{ matrix.name }}
-        run: |
-          python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/fixtures" > /dev/null 2>&1 &
-          server=$!
-          trap 'kill "$server"' EXIT
-          for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fsS -o /dev/null http://127.0.0.1:8080/second-version && break; sleep 1; done
-          docker run --rm --network host --cap-add LINUX_IMMUTABLE -v "$PWD/test/installers:/tests:ro" \
-            -e TAG -e REQUIRE -e DEPS -e FIXTURES=http://127.0.0.1:8080 -e BASE="$BASE_URL" "$IMAGE" \
-            sh -c 'eval "$DEPS" && sh /tests/run-cases.sh'

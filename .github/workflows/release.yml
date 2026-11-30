@@ -5,6 +5,8 @@ on:
     branches: [main]
 
 # Read-only by default; publish-npm adds only id-token for provenance.
+# npm publish runs prepublishOnly (lint, unit tests, build) first, so nothing is published
+# unless that gate passes.
 permissions:
   contents: read
 
@@ -13,21 +15,7 @@ permissions:
 # these jobs can reach our signing and publishing secrets, so only the exact reviewed code
 # may run. To update one, bump the SHA and its version comment together, by hand.
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false # nothing here pushes; keep the token out of .git/config
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          package-manager-cache: false # never restore a cache into a signing/publishing build
-          node-version: 20
-      - run: npm ci
-      - run: npm run prepublishOnly
-
   publish-npm:
-    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: read
