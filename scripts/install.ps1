@@ -21,7 +21,7 @@
 #                             (<url>/latest/VERSION, <url>/v<version>/<file>). GitHub works
 #                             for a given version:
 #                             https://github.com/ATOAPaymentsLimited/Atoa-CLI/releases/download
-param([string]$Version)
+[CmdletBinding()] param([string]$Version) # CmdletBinding: unknown options are an error, not ignored
 
 # Everything runs in a child scope and fails with `throw`, never `exit`: under
 # `irm | iex` this script runs inside the caller's session, so `exit` would close
@@ -31,10 +31,25 @@ param([string]$Version)
   $ProgressPreference = 'SilentlyContinue' # the progress bar makes 5.1 downloads crawl
   Set-StrictMode -Version Latest
 
+  # Locked-down machines (AppLocker / WDAC) run scripts in Constrained Language Mode,
+  # where the .NET calls below are blocked. Stop up front with steps that work there.
+  if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+    throw ("atoa install: PowerShell is in $($ExecutionContext.SessionState.LanguageMode) mode (set by your IT policy), so this installer can't run. " +
+      'Install by hand: read the version from https://cli.atoa.me/latest/VERSION, download atoa-windows-x64.zip and SHA256SUMS ' +
+      'from https://cli.atoa.me/<version>/, check Get-FileHash matches SHA256SUMS, and unzip atoa.exe into a folder on your PATH. ' +
+      'Or ask IT to allow the installer. Node.js users can run: npm install -g @atoapayments/atoa-cli')
+  }
+
   # The release workflow replaces 'latest' with the release's own tag in the copy it
   # publishes, so an installer downloaded from a given release installs that release.
   $ReleaseTag = 'latest'
   $Downloads = if ($env:ATOA_DOWNLOAD_URL) { $env:ATOA_DOWNLOAD_URL.TrimEnd('/') } else { 'https://cli.atoa.me' }
+  # Plain HTTP only for a local test server; everything else must be HTTPS.
+  if ($Downloads -notmatch '^(https://|http://(localhost|127\.0\.0\.1)(:\d+)?(/|$))') {
+    throw "atoa install: ATOA_DOWNLOAD_URL must be an https:// URL (got '$Downloads')"
+  }
+  # Who must have signed atoa.exe. The release job checks this matches its certificate.
+  $PublisherOrg = 'Atoa Payments Limited'
   $VersionPattern = '^v?\d+\.\d+\.\d+(-rc\.\d+)?$'
   $Version = if ($Version) { $Version } elseif ($env:ATOA_VERSION) { $env:ATOA_VERSION } else { $ReleaseTag }
   if ($Version -ne 'latest' -and $Version -notmatch $VersionPattern) {
@@ -53,8 +68,12 @@ param([string]$Version)
   $asset = "atoa-windows-$arch.zip"
   $sums = 'SHA256SUMS'
 
-  # Add TLS 1.2 without removing what the caller's session already allows.
-  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  # Old .NET defaults to SSL3/TLS 1.0 only, so add TLS 1.2. Leave SystemDefault (0)
+  # alone: the OS already offers TLS 1.2+, and the setting outlives this script.
+  $protocols = [Net.ServicePointManager]::SecurityProtocol
+  if ([int]$protocols -ne 0 -and -not ($protocols -band [Net.SecurityProtocolType]::Tls12)) {
+    [Net.ServicePointManager]::SecurityProtocol = $protocols -bor [Net.SecurityProtocolType]::Tls12
+  }
 
   # --- resolve download base ------------------------------------------------
   # "latest" resolves to an exact version first, and every file then comes from
@@ -113,8 +132,8 @@ param([string]$Version)
     if ($sig.Status -ne 'Valid') {
       throw "atoa install: Authenticode signature not valid (status: $($sig.Status)). Aborting."
     }
-    if ($sig.SignerCertificate.Subject -notmatch '(^|,\s*)O=Atoa Payments Limited(,|$)') {
-      throw "atoa install: signed by '$($sig.SignerCertificate.Subject)', not Atoa Payments Limited. Aborting."
+    if ($sig.SignerCertificate.Subject -notmatch "(^|,\s*)O=$([regex]::Escape($PublisherOrg))(,|$)") {
+      throw "atoa install: signed by '$($sig.SignerCertificate.Subject)', not $PublisherOrg. Aborting."
     }
     Write-Host "Authenticode signature OK ($($sig.SignerCertificate.Subject))."
 
@@ -122,11 +141,11 @@ param([string]$Version)
     # A running atoa.exe can't be overwritten but can be renamed, so move the
     # old one aside first (put back if the new one can't be moved in). Copies
     # still in use are left behind and removed by a later run.
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    Get-ChildItem -Path $dest -Filter 'atoa.exe.old-*' | Remove-Item -Force -ErrorAction SilentlyContinue
     $old = "$exe.old-$([Guid]::NewGuid())"
-    if (Test-Path $exe) { Move-Item -Force $exe $old }
     try {
+      New-Item -ItemType Directory -Force -Path $dest | Out-Null
+      Get-ChildItem -Path $dest -Filter 'atoa.exe.old-*' | Remove-Item -Force -ErrorAction SilentlyContinue
+      if (Test-Path $exe) { Move-Item -Force $exe $old }
       Move-Item -Force $downloaded $exe
     } catch {
       if (Test-Path $old) { Move-Item -Force $old $exe }

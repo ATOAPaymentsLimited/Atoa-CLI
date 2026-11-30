@@ -27,8 +27,11 @@ set -eu
 # The release workflow replaces "latest" with the release's own tag in the copy it
 # publishes, so an installer downloaded from a given release installs that release.
 RELEASE_TAG="latest"
-DOWNLOADS="${ATOA_DOWNLOAD_URL:-https://cli.atoa.me}"
-DOWNLOADS="${DOWNLOADS%/}"
+# Who signs what this installer accepts. The release job checks these against the
+# key and certificates it actually signed with.
+ATOA_KEY_FPR="CD41B3FD0E27808CAF7D7BDF5C3CBA695F1BE613" # GPG key that signs SHA256SUMS
+ATOA_TEAM_ID="93322BSZUH"                             # Apple Developer ID team (macOS)
+MACOS_MIN="13.5"                                      # oldest macOS the embedded Node 24 runs on
 
 err() {
   echo "atoa install: $1" >&2
@@ -38,6 +41,19 @@ err() {
 is_version() {
   printf '%s' "$1" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'
 }
+
+# Everything runs from main, called on the last line, so a download cut off
+# part-way through runs nothing instead of half an installer.
+main() {
+DOWNLOADS="${ATOA_DOWNLOAD_URL:-https://cli.atoa.me}"
+DOWNLOADS="${DOWNLOADS%/}"
+# Plain HTTP only for a local test server; everything else must be HTTPS.
+case "$DOWNLOADS" in
+  *@*) err "ATOA_DOWNLOAD_URL must not contain '@' (got '$DOWNLOADS')" ;;
+  https://*) secure=1 ;;
+  http://localhost | http://localhost:* | http://localhost/* | http://127.0.0.1 | http://127.0.0.1:* | http://127.0.0.1/*) secure=0 ;;
+  *) err "ATOA_DOWNLOAD_URL must be an https:// URL (got '$DOWNLOADS')" ;;
+esac
 
 VERSION="${ATOA_VERSION:-$RELEASE_TAG}"
 while [ $# -gt 0 ]; do
@@ -76,34 +92,49 @@ if [ "$os_name" = "darwin" ] && [ "$arch" = "x64" ] && [ "$(sysctl -n sysctl.pro
   arch="arm64"
 fi
 
+if [ "$os_name" = "darwin" ]; then
+  macos="$(sw_vers -productVersion)"
+  oldest="$(printf '%s\n%s\n' "$MACOS_MIN" "$macos" | sort -t. -k1,1n -k2,2n -k3,3n | head -n 1)"
+  [ "$oldest" = "$MACOS_MIN" ] || err "atoa needs macOS ${MACOS_MIN} or later (this Mac runs ${macos})."
+fi
+
 asset="atoa-${os_name}-${arch}.tar.gz"
 sums="SHA256SUMS"
 
 command -v tar >/dev/null 2>&1 || err "need tar to unpack the download."
 
 # --- download tool ----------------------------------------------------------
+# HTTPS with TLS 1.2+, and redirects may not drop to plain HTTP. BusyBox wget has
+# no --https-only and follows any redirect; the checksum (and GPG, if the key is
+# imported) still guards what it downloads.
 if command -v curl >/dev/null 2>&1; then
-  dl() { curl -fsSL "$1" -o "$2"; }
-  fetch() { curl -fsSL "$1"; }
+  if [ "$secure" = 1 ]; then
+    dl() { curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "$1" -o "$2"; }
+  else
+    dl() { curl -fsSL "$1" -o "$2"; }
+  fi
 elif command -v wget >/dev/null 2>&1; then
-  dl() { wget -qO "$2" "$1"; }
-  fetch() { wget -qO- "$1"; }
+  if [ "$secure" = 1 ] && wget --help 2>&1 | grep -q -- --https-only; then
+    dl() { wget -q --https-only --secure-protocol=TLSv1_2 -O "$2" "$1"; }
+  else
+    dl() { wget -qO "$2" "$1"; }
+  fi
 else
   err "need curl or wget to download."
 fi
 
 # "latest" resolves to an exact version first, and every file then comes from that
 # version's folder, so an install never mixes files from two releases.
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
 if [ "$VERSION" = "latest" ]; then
-  latest="$(fetch "${DOWNLOADS}/latest/VERSION")" || err "could not read the latest version from ${DOWNLOADS}/latest/VERSION"
-  VERSION="$(printf '%s' "$latest" | tr -d '[:space:]')"
+  dl "${DOWNLOADS}/latest/VERSION" "${tmp}/VERSION" || err "could not read the latest version from ${DOWNLOADS}/latest/VERSION"
+  VERSION="$(tr -d '[:space:]' <"${tmp}/VERSION")"
   is_version "$VERSION" || err "unexpected latest version '$VERSION' from ${DOWNLOADS}/latest/VERSION"
 fi
 VERSION="v${VERSION#v}"
 base="${DOWNLOADS}/${VERSION}"
-
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT INT TERM
 
 echo "Downloading ${asset} (${VERSION})..."
 dl "${base}/${asset}" "${tmp}/${asset}" || err "download failed for ${base}/${asset}"
@@ -131,7 +162,6 @@ echo "Checksum OK."
 # to every release), SHA256SUMS must carry a valid signature from exactly that
 # key, or the install aborts. Without the key we can't authenticate, so warn
 # (the checksum is still verified).
-ATOA_KEY_FPR="CD41B3FD0E27808CAF7D7BDF5C3CBA695F1BE613"
 if command -v gpg >/dev/null 2>&1 && gpg --list-keys "$ATOA_KEY_FPR" >/dev/null 2>&1; then
   [ -f "${tmp}/${sums}.asc" ] || err "no ${sums}.asc found, so the download can't be authenticated. Aborting."
   gpg --status-fd 1 --verify "${tmp}/${sums}.asc" "${tmp}/${sums}" 2>/dev/null \
@@ -145,6 +175,19 @@ fi
 # --- unpack (only after the archive has been verified) ----------------------
 tar -xzf "${tmp}/${asset}" -C "$tmp" atoa 2>/dev/null || err "could not unpack atoa from ${asset}."
 
+# --- verify the macOS code signature ---------------------------------------
+# Unchanged since signing, and signed by a Developer ID certificate that Apple issued
+# to Atoa's team: the requirement is anchored in Apple's root, so a self-made
+# certificate claiming the same Team ID doesn't pass.
+if [ "$os_name" = "darwin" ]; then
+  requirement="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"${ATOA_TEAM_ID}\""
+  if ! codesign --verify --strict -R="$requirement" "${tmp}/atoa" 2>/dev/null; then
+    team="$(codesign -dv --verbose=4 "${tmp}/atoa" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+    err "atoa is not signed by Atoa's Developer ID (Team ID ${ATOA_TEAM_ID}; found '${team:-none}') or was changed after signing. Aborting."
+  fi
+  echo "Code signature OK (Atoa Developer ID, Team ID ${ATOA_TEAM_ID})."
+fi
+
 # --- install ----------------------------------------------------------------
 if [ -n "${ATOA_INSTALL_DIR:-}" ]; then
   dest="$ATOA_INSTALL_DIR"
@@ -154,9 +197,11 @@ else
   dest="$HOME/.local/bin"
 fi
 
-mkdir -p "$dest"
+mkdir -p "$dest" 2>"${tmp}/install.err" \
+  || err "could not create ${dest}: $(cat "${tmp}/install.err"). Set ATOA_INSTALL_DIR to a folder you can write to."
 dest="$(cd "$dest" && pwd)" # absolute, so the PATH entry works from any directory
-install -m 0755 "${tmp}/atoa" "${dest}/atoa"
+install -m 0755 "${tmp}/atoa" "${dest}/atoa" 2>"${tmp}/install.err" \
+  || err "could not install ${dest}/atoa: $(cat "${tmp}/install.err"). Set ATOA_INSTALL_DIR to a folder you can write to."
 echo "Installed atoa -> ${dest}/atoa"
 
 # curl-downloaded binaries usually aren't quarantined, but strip the attribute
@@ -196,3 +241,6 @@ fi
 
 "${dest}/atoa" --version || err "installed ${dest}/atoa but 'atoa --version' failed."
 echo "Run 'atoa login' to get started."
+}
+
+main "$@"
