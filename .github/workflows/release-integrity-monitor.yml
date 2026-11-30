@@ -1,0 +1,134 @@
+# Checks every hour that what customers download from cli.atoa.me is exactly the latest
+# GitHub Release, and that the release still verifies: checksums, the GPG signature against
+# the committed key, build attestations, and immutability. Once a day a Windows job also
+# checks the Authenticode signature, which can go invalid if the certificate is revoked.
+# Posts to Slack only when a check fails.
+#
+# Runs once cli.atoa.me is configured (the CLI_DOWNLOADS_BUCKET repository variable is
+# set, the same switch that turns on publish-downloads in binaries.yml).
+
+name: Release integrity monitor
+
+on:
+  schedule:
+    - cron: '17 * * * *' # hourly
+    - cron: '43 6 * * *' # daily, adds the Windows signature check
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-integrity-monitor
+  cancel-in-progress: false
+
+env:
+  CLI_DOWNLOADS_URL: https://cli.atoa.me
+  WINDOWS_PUBLISHER_ORG: Atoa Payments Limited
+
+# Every action below is pinned to a full commit SHA (the version is in the trailing
+# comment). A tag like @v4 can be moved by whoever controls that repo, so only the exact
+# reviewed code may run. Dependabot (.github/dependabot.yml) opens a PR when a newer
+# version is out.
+jobs:
+  downloads:
+    name: cli.atoa.me matches the latest release
+    if: vars.CLI_DOWNLOADS_BUCKET != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+
+      - name: Download the latest release
+        run: |
+          tag="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" -D release
+
+      - name: Release verifies
+        working-directory: release
+        run: |
+          sha256sum -c SHA256SUMS
+          verify_home="$(mktemp -d)"
+          gpg --homedir "$verify_home" --batch --import ../scripts/atoa-release-signing-key.asc
+          fpr="$(gpg --show-keys --with-colons ../scripts/atoa-release-signing-key.asc | awk -F: '/^fpr/ {print $10; exit}')"
+          gpg --homedir "$verify_home" --batch --status-fd 1 --verify SHA256SUMS.asc SHA256SUMS 2>/dev/null \
+            | grep -q "^\[GNUPG:\] VALIDSIG .*$fpr" \
+            || { echo "::error::SHA256SUMS.asc of $TAG does not verify against scripts/atoa-release-signing-key.asc"; exit 1; }
+          for f in *; do
+            gh attestation verify "$f" -R "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/binaries.yml" --source-ref "refs/tags/$TAG" > /dev/null \
+              || { echo "::error::$f of $TAG failed build-provenance verification"; exit 1; }
+          done
+          immutable="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .immutable)"
+          [ "$immutable" = "true" ] || { echo "::error::Release $TAG is not immutable"; exit 1; }
+
+      # publish-downloads uploads the release's own files to both folders, so each must
+      # be byte-identical to the release asset. For the first hour after a release is
+      # published, publish-downloads may still be uploading, so a not-yet-updated
+      # latest/ is a notice, not an alert.
+      - name: cli.atoa.me serves exactly the release
+        working-directory: release
+        run: |
+          served="$(curl -fsS --proto '=https' "$CLI_DOWNLOADS_URL/latest/VERSION" | tr -d '[:space:]')"
+          if [ "$served" != "$TAG" ]; then
+            published="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .published_at)"
+            if [ $(( $(date +%s) - $(date -d "$published" +%s) )) -lt 3600 ]; then
+              echo "::notice::$TAG was published at $published; cli.atoa.me/latest/ still serves '$served'. Checking again next hour."
+              exit 0
+            fi
+            echo "::error::$CLI_DOWNLOADS_URL/latest/VERSION is '$served', the latest release is $TAG"
+            exit 1
+          fi
+          failed=0
+          for f in *; do
+            for folder in latest "$TAG"; do
+              if ! curl -fsS --proto '=https' "$CLI_DOWNLOADS_URL/$folder/$f" | cmp -s - "$f"; then
+                echo "::error::$CLI_DOWNLOADS_URL/$folder/$f differs from the $TAG release asset"
+                failed=1
+              fi
+            done
+          done
+          exit "$failed"
+
+  authenticode:
+    name: Windows signature still valid
+    if: vars.CLI_DOWNLOADS_BUCKET != '' && (github.event.schedule == '43 6 * * *' || github.event_name == 'workflow_dispatch')
+    runs-on: windows-latest
+    steps:
+      - name: Check atoa.exe from cli.atoa.me/latest
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $tag = (Invoke-RestMethod "$env:CLI_DOWNLOADS_URL/latest/VERSION").Trim()
+          $zip = Join-Path $env:RUNNER_TEMP 'atoa.zip'
+          Invoke-WebRequest "$env:CLI_DOWNLOADS_URL/$tag/atoa-windows-x64.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'atoa')
+          $sig = Get-AuthenticodeSignature (Join-Path $env:RUNNER_TEMP 'atoa\atoa.exe')
+          Write-Output "$tag Status: $($sig.Status); Signer: $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw "atoa.exe ($tag) Authenticode signature is $($sig.Status)" }
+          $org = [regex]::Escape($env:WINDOWS_PUBLISHER_ORG)
+          if ($sig.SignerCertificate.Subject -notmatch "(^|,\s*)O=$org(,|$)") {
+            throw "atoa.exe ($tag) is signed by '$($sig.SignerCertificate.Subject)', expected O=$env:WINDOWS_PUBLISHER_ORG"
+          }
+
+  alert:
+    name: Alert on failure
+    needs: [downloads, authenticode]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post to Slack
+        env:
+          SLACK_ALERTS_WEBHOOK: ${{ secrets.SLACK_ALERTS_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$SLACK_ALERTS_WEBHOOK" ] || { echo "::error::SLACK_ALERTS_WEBHOOK is not set; the failure was not reported"; exit 1; }
+          payload="$(jq -n --arg run "$RUN_URL" \
+            '{text: ":rotating_light: Atoa CLI release integrity check failed. What customers download from cli.atoa.me may not match the GitHub release. Details: \($run)"}')"
+          curl -fsS -X POST -H 'Content-Type: application/json' --data "$payload" "$SLACK_ALERTS_WEBHOOK"

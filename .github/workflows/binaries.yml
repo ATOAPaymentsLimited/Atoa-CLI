@@ -19,8 +19,8 @@
 # becomes the release notes; a lightweight tag gets GitHub's generated notes.
 #   git tag -a v1.2.3 -F notes.md <sha> && git push origin v1.2.3
 #
-# A failed release: use "Re-run failed jobs" on its run. A release that is
-# already published with assets is never modified.
+# A run that fails before "Publish release" can be re-run ("Re-run failed jobs"). Once
+# published, a release is immutable: fix forward with the next version or rc number.
 
 name: Binaries
 
@@ -42,7 +42,15 @@ concurrency:
 
 env:
   CLI_DOWNLOADS_URL: https://cli.atoa.me
+  # Who must have signed the binaries. install.sh and install.ps1 pin the same values,
+  # and the release job fails if they drift apart.
+  APPLE_TEAM_ID: 93322BSZUH # Developer ID Application: Atoa Payments Ltd
+  WINDOWS_PUBLISHER_ORG: Atoa Payments Limited # Authenticode signer O=
 
+# Every action and reusable workflow below is pinned to a full commit SHA (the version is
+# in the trailing comment). A tag like @v4 can be moved by whoever controls that repo, and
+# these jobs can reach our signing and publishing secrets, so only the exact reviewed code
+# may run. Dependabot (.github/dependabot.yml) opens a PR when a newer version is out.
 jobs:
   build:
     name: build (${{ matrix.asset }})
@@ -62,13 +70,21 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+          # Tag runs need the branch history for the ancestry check below.
+          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          package-manager-cache: false # never restore a cache into a signing/publishing build
           node-version: '24'
 
-      # The binary reports package.json's version, so a release tag must match it.
+      # The binary reports package.json's version, so a release tag must match it. The
+      # tagged commit must already be on main or develop, so a release is only ever built
+      # from merged code. (Keeping the signing keys away from unmerged code is the job of
+      # the release-signing environment and the tag ruleset, not this check.)
       - name: Check release tag
         if: github.ref_type == 'tag'
         run: |
@@ -77,6 +93,10 @@ jobs:
           suffix="${GITHUB_REF_NAME#"$base"}"
           if [ "$base" != "v$version" ] || [[ -n "$suffix" && ! "$suffix" =~ ^-rc\.[0-9]+$ ]]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version (expected v$version or v$version-rc.N)"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main && ! git merge-base --is-ancestor "$GITHUB_SHA" origin/develop; then
+            echo "::error::Tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main or develop. Tag a merged commit."
             exit 1
           fi
 
@@ -146,20 +166,46 @@ jobs:
             --wait --output-format json | tee "$RUNNER_TEMP/notarize.json"
           [ "$(jq -r .status "$RUNNER_TEMP/notarize.json")" = "Accepted" ]
 
+      # Checks what Gatekeeper will check on a customer's Mac: notarized, and signed by
+      # Atoa's Developer ID team. If the runner has Gatekeeper assessments switched off,
+      # spctl can't answer, so codesign asks Apple for the notarization ticket instead
+      # (never a silent pass). Retries cover the ticket taking a minute to publish.
+      - name: Check notarization and Team ID
+        if: runner.os == 'macOS'
+        run: |
+          bin="dist/bin/${{ matrix.bin }}"
+          spctl --status || true
+          notarized=false
+          for attempt in 1 2 3 4 5; do
+            if spctl --status 2>&1 | grep -q 'assessments enabled'; then
+              assessment="$(spctl -a -vvv -t install "$bin" 2>&1 || true)"
+              echo "$assessment"
+              grep -q 'source=Notarized Developer ID' <<< "$assessment" && notarized=true
+            else
+              codesign --verify --strict --check-notarization -R='notarized' "$bin" && notarized=true
+            fi
+            [ "$notarized" = true ] && break
+            echo "Notarization not visible yet (attempt $attempt); retrying in 30s"
+            sleep 30
+          done
+          [ "$notarized" = true ] || { echo "::error::$bin is not recognised as notarized"; exit 1; }
+          team="$(codesign -dv --verbose=4 "$bin" 2>&1 | awk -F= '/^TeamIdentifier=/ {print $2}')"
+          [ "$team" = "$APPLE_TEAM_ID" ] || { echo "::error::$bin is signed by team '$team', expected $APPLE_TEAM_ID"; exit 1; }
+
       - name: Remove signing keychain and key
         if: always() && runner.os == 'macOS'
         run: |
           security delete-keychain "$RUNNER_TEMP/build.keychain" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/api_key.p8"
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         if: runner.os == 'Windows'
         with:
           dotnet-version: '8.0.x'
 
       - name: Sign Windows binary
         if: runner.os == 'Windows'
-        uses: azure/artifact-signing-action@v0
+        uses: azure/artifact-signing-action@1d365fec12862c4aa68fcac418143d73f0cea293 # v0.5.11
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -173,7 +219,7 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
-      # install.ps1 refuses a binary whose Authenticode signature isn't Valid.
+      # The same rule install.ps1 applies: Valid, and signed by Atoa's organisation.
       - name: Check Windows signature
         if: runner.os == 'Windows'
         shell: pwsh
@@ -181,6 +227,10 @@ jobs:
           $sig = Get-AuthenticodeSignature 'dist/bin/${{ matrix.bin }}'
           Write-Output "Status: $($sig.Status); Signer: $($sig.SignerCertificate.Subject)"
           if ($sig.Status -ne 'Valid') { throw "Authenticode signature is $($sig.Status)" }
+          $org = [regex]::Escape($env:WINDOWS_PUBLISHER_ORG)
+          if ($sig.SignerCertificate.Subject -notmatch "(^|,\s*)O=$org(,|$)") {
+            throw "Signed by '$($sig.SignerCertificate.Subject)', expected O=$env:WINDOWS_PUBLISHER_ORG"
+          }
 
       # Ships the signed binary compressed (about 64% smaller download). The
       # signature lives inside the binary (Authenticode / Mach-O code signature),
@@ -212,7 +262,7 @@ jobs:
           [ "$actual" = "$expected" ] || { echo "::error::$bin --version printed '$actual', expected '$expected'"; exit 1; }
           "$bin" --help > /dev/null
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.asset }}
           path: dist/release/${{ matrix.asset }}
@@ -234,11 +284,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
 
       # A release that is already published with assets is never modified:
       # re-signing changes the binaries' hashes and would break pinned checksums.
-      # (A release created in the UI is published with no assets; that one is filled in.)
+      # (Immutable releases also make GitHub refuse it; this fails earlier and clearer.)
       - name: Check existing release
         run: |
           if gh release view "$TAG" > /dev/null 2>&1; then
@@ -250,7 +302,7 @@ jobs:
             fi
           fi
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: out
           merge-multiple: true
@@ -266,6 +318,10 @@ jobs:
             || { echo "::error::could not stamp $TAG into install.sh"; exit 1; }
           grep -qx "  \$ReleaseTag = '$TAG'" out/install.ps1 \
             || { echo "::error::could not stamp $TAG into install.ps1"; exit 1; }
+          grep -q "^ATOA_TEAM_ID=\"$APPLE_TEAM_ID\"" out/install.sh \
+            || { echo "::error::install.sh does not pin Apple Team ID $APPLE_TEAM_ID"; exit 1; }
+          grep -qF "\$PublisherOrg = '$WINDOWS_PUBLISHER_ORG'" out/install.ps1 \
+            || { echo "::error::install.ps1 does not pin publisher O=$WINDOWS_PUBLISHER_ORG"; exit 1; }
           cp scripts/atoa-release-signing-key.asc out/
           cd out && sha256sum -- * > SHA256SUMS
 
@@ -303,17 +359,28 @@ jobs:
             esac
           done
 
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             out/*
             unpacked/*/*
+
+      # What customers and publish-downloads run: every attested file must verify.
+      - name: Verify attestations
+        run: |
+          for f in out/* unpacked/*/*; do
+            gh attestation verify "$f" -R "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/binaries.yml" --source-ref "refs/tags/$TAG" > /dev/null \
+              || { echo "::error::$f failed build-provenance verification"; exit 1; }
+          done
 
       # The default checkout can leave an annotated tag lightweight locally, so
       # fetch the real tag object (needed to tell them apart and for --notes-from-tag).
       - name: Attach assets to draft release
         run: |
           git fetch --force --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          tagged="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          [ "$tagged" = "$GITHUB_SHA" ] \
+            || { echo "::error::Tag $TAG moved to $tagged during the run; the binaries were built from $GITHUB_SHA"; exit 1; }
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" out/* --clobber
           elif [ "$(git cat-file -t "refs/tags/$TAG")" = "tag" ]; then
@@ -343,6 +410,14 @@ jobs:
             echo "latest=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # GitHub must have locked the published release: no asset can be added, replaced
+      # or removed, and the tag can't be moved.
+      - name: Check the published release is immutable
+        run: |
+          immutable="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .immutable)"
+          [ "$immutable" = "true" ] \
+            || { echo "::error::Release $TAG is not immutable. Turn on immutable releases (repo Settings > General > Releases)."; exit 1; }
+
   # Serves the release from https://cli.atoa.me/<tag>/ (write-once) and, when it is
   # the latest stable version, https://cli.atoa.me/latest/. The files are pulled back
   # from the published GitHub Release and checked against SHA256SUMS and their build
@@ -354,6 +429,10 @@ jobs:
     if: github.ref_type == 'tag' && vars.CLI_DOWNLOADS_BUCKET != ''
     runs-on: ubuntu-latest
     environment: release-signing # the AWS role only trusts this environment
+    # One release at a time writes cli.atoa.me, so two tags pushed together can't race on latest/.
+    concurrency:
+      group: cli-downloads
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write # assume the AWS role through OIDC
@@ -371,11 +450,11 @@ jobs:
           cd out
           sha256sum -c SHA256SUMS
           for f in *; do
-            gh attestation verify "$f" -R "$GITHUB_REPOSITORY" > /dev/null \
+            gh attestation verify "$f" -R "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/binaries.yml" --source-ref "refs/tags/$TAG" > /dev/null \
               || { echo "::error::$f failed build-provenance verification"; exit 1; }
           done
 
-      - uses: aws-actions/configure-aws-credentials@v6
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           role-to-assume: ${{ vars.CLI_DOWNLOADS_ROLE_ARN }}
           aws-region: ${{ vars.CLI_DOWNLOADS_REGION }}
@@ -414,6 +493,15 @@ jobs:
           for f in *; do
             upload "$TAG/$f" "$f" "public, max-age=31536000, immutable" write-once
           done
+          # Re-checked here, after waiting for the cli-downloads lock: a higher version
+          # may have been published since the release job ran.
+          if [ "$IS_LATEST" = "true" ]; then
+            current="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
+            if [ "$current" != "$TAG" ]; then
+              echo "::notice::$current is now the latest release; leaving latest/ to it"
+              IS_LATEST=false
+            fi
+          fi
           if [ "$IS_LATEST" = "true" ]; then
             for f in *; do
               case "$f" in install.sh | install.ps1) continue ;; esac
@@ -425,12 +513,25 @@ jobs:
             upload latest/VERSION "$RUNNER_TEMP/VERSION" "public, max-age=300"
             invalidation="$(aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths '/latest/*' --query Invalidation.Id --output text)"
             aws cloudfront wait invalidation-completed --distribution-id "$DISTRIBUTION_ID" --id "$invalidation"
+            touch "$RUNNER_TEMP/latest-updated"
           fi
 
       - name: Check cli.atoa.me serves this release
         run: |
           curl -fsS "$CLI_DOWNLOADS_URL/$TAG/SHA256SUMS" | cmp - out/SHA256SUMS
-          if [ "$IS_LATEST" = "true" ]; then
+          if [ -f "$RUNNER_TEMP/latest-updated" ]; then
             served="$(curl -fsS "$CLI_DOWNLOADS_URL/latest/VERSION" | tr -d '[:space:]')"
             [ "$served" = "$TAG" ] || { echo "::error::$CLI_DOWNLOADS_URL/latest/VERSION says '$served', expected $TAG"; exit 1; }
           fi
+
+  # Runs every installer case against the release just published, on every supported OS.
+  installer-tests:
+    needs: [release, publish-downloads]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.publish-downloads.result != 'failure' }}
+    permissions:
+      contents: read
+      attestations: read
+    uses: $/.github/workflows/installer-tests.yml # $/ = this repo at the running commit
+    with:
+      tag: ${{ github.ref_name }}
+      base-url: ${{ needs.publish-downloads.result == 'success' && 'https://cli.atoa.me' || '' }}
