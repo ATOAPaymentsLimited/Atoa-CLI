@@ -18,8 +18,10 @@ Accurate failure reporting, and `signup` / `bank add` runnable without a termina
   `https://cli.atoa.me/v<version>/`. Install with
   `curl -fsSL https://cli.atoa.me/latest/install.sh | sh` or
   `irm https://cli.atoa.me/latest/install.ps1 | iex`; pin a version with its folder
-  (`/v0.4.0/install.sh`), `--version` / `-Version`, or `ATOA_VERSION`. The npm package now
-  publishes with provenance.
+  (`/v0.4.0/install.sh`), `--version` / `-Version`, or `ATOA_VERSION`. The installers download
+  over HTTPS only and refuse a binary not signed by Atoa (macOS Team ID, Windows publisher).
+  The npm package now publishes with provenance. See `SECURITY.md` to verify a release or report
+  a vulnerability.
 - **A flag for every prompted value on `signup`**, so it can run with no terminal: `--otp`,
   `--accept-terms`, `--marketing`, `--start-new`, and one for each onboarding field. It runs as two
   invocations — the first sends the one-time code, the second carries it plus every value.

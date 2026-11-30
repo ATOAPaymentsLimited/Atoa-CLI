@@ -18,7 +18,10 @@ powershell -c "irm https://cli.atoa.me/latest/install.ps1 | iex"
 ```
 
 To install a specific version, use its folder instead of `latest`, e.g.
-`https://cli.atoa.me/v0.4.0/install.sh`.
+`https://cli.atoa.me/v0.4.0/install.sh`. If `gh` is available and your instructions ask you to
+verify what you run, download the installer first, run
+`gh attestation verify <file> -R ATOAPaymentsLimited/Atoa-CLI --signer-workflow ATOAPaymentsLimited/Atoa-CLI/.github/workflows/binaries.yml`, then run that file. The installer
+exits non-zero on any failed check; report its error message rather than retrying from another source.
 
 If Node.js 20+ is available you can skip installing: `npx -y @atoapayments/atoa-cli@latest <command>`.
 
