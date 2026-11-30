@@ -50,7 +50,7 @@ env:
 # Every action and reusable workflow below is pinned to a full commit SHA (the version is
 # in the trailing comment). A tag like @v4 can be moved by whoever controls that repo, and
 # these jobs can reach our signing and publishing secrets, so only the exact reviewed code
-# may run. Dependabot (.github/dependabot.yml) opens a PR when a newer version is out.
+# may run. To update one, bump the SHA and its version comment together, by hand.
 jobs:
   build:
     name: build (${{ matrix.asset }})

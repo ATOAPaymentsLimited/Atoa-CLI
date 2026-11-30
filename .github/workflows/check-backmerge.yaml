@@ -20,10 +20,10 @@ permissions:
 # Every action and reusable workflow below is pinned to a full commit SHA (the version is
 # in the trailing comment). A tag like @v4 can be moved by whoever controls that repo, and
 # these jobs can reach our signing and publishing secrets, so only the exact reviewed code
-# may run. Dependabot (.github/dependabot.yml) opens a PR when a newer version is out.
+# may run. To update one, bump the SHA and its version comment together, by hand.
 jobs:
   check_backmerge:
-    uses: ATOAPaymentsLimited/.github/.github/workflows/check-backmerge.yaml@dd084bd087908590706a2586a6c1629a9cfab0b4 # main on 2026-11-30; Dependabot only tracks tags, so bump this by hand
+    uses: ATOAPaymentsLimited/.github/.github/workflows/check-backmerge.yaml@dd084bd087908590706a2586a6c1629a9cfab0b4 # main on 2026-11-30
     with:
       pr_number: ${{ inputs.pr_number }}
     secrets:

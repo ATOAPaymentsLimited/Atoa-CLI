@@ -37,8 +37,8 @@ permissions:
 
 # Every action below is pinned to a full commit SHA (the version is in the trailing comment),
 # and the lint and container images to a digest. A tag can be moved by whoever controls that
-# repo, so only the exact reviewed code may run. Dependabot (.github/dependabot.yml) opens a
-# PR when a newer action version is out.
+# repo, so only the exact reviewed code may run. To update one, bump the SHA (or digest) and
+# its version comment together, by hand.
 jobs:
   workflows:
     name: actionlint + zizmor
@@ -52,7 +52,7 @@ jobs:
 
       # actionlint 1.7.12 predates GitHub's `uses: $/...` same-repository syntax (July 2026)
       # and reports it as a malformed reusable workflow call. Only that message is ignored;
-      # drop the -ignore once a Dependabot-bumped actionlint understands `$/`.
+      # drop the -ignore once a newer actionlint understands `$/`.
       - name: actionlint
         # rhysd/actionlint 1.7.12
         run: >
