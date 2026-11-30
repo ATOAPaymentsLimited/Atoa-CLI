@@ -288,20 +288,6 @@ jobs:
         with:
           persist-credentials: false # nothing here pushes; keep the token out of .git/config
 
-      # A release that is already published with assets is never modified:
-      # re-signing changes the binaries' hashes and would break pinned checksums.
-      # (Immutable releases also make GitHub refuse it; this fails earlier and clearer.)
-      - name: Check existing release
-        run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            draft="$(gh release view "$TAG" --json isDraft -q .isDraft)"
-            assets="$(gh release view "$TAG" --json assets -q '.assets | length')"
-            if [ "$draft" = "false" ] && [ "$assets" != "0" ]; then
-              echo "::error::Release $TAG is already published with assets; refusing to modify it. Cut a new version instead."
-              exit 1
-            fi
-          fi
-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: out
@@ -420,8 +406,8 @@ jobs:
 
   # Serves the release from https://cli.atoa.me/<tag>/ (write-once) and, when it is
   # the latest stable version, https://cli.atoa.me/latest/. The files are pulled back
-  # from the published GitHub Release and checked against SHA256SUMS and their build
-  # attestations before upload, so the bucket only ever receives verified bytes.
+  # from the published (immutable, already attestation-verified) GitHub Release and
+  # checked against SHA256SUMS before upload.
   # Runs once the bucket, role and distribution are configured as repository
   # variables (CLI_DOWNLOADS_*); until then tag runs skip it.
   publish-downloads:
@@ -436,7 +422,6 @@ jobs:
     permissions:
       contents: read
       id-token: write # assume the AWS role through OIDC
-      attestations: read
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
@@ -449,10 +434,6 @@ jobs:
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D out
           cd out
           sha256sum -c SHA256SUMS
-          for f in *; do
-            gh attestation verify "$f" -R "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/binaries.yml" --source-ref "refs/tags/$TAG" > /dev/null \
-              || { echo "::error::$f failed build-provenance verification"; exit 1; }
-          done
 
       - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:

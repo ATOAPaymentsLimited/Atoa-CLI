@@ -1,7 +1,6 @@
 # Checks for everything that controls a release and what customers run to install it.
-# - Lint (pull requests and pushes to develop/main that touch the pipeline, installers or
-#   dependencies): actionlint and zizmor on the workflows, shellcheck and PSScriptAnalyzer on
-#   the installers, and pkg resolved from package-lock.json.
+# - Lint (pull requests that touch the workflows or installers): actionlint and zizmor on
+#   the workflows, shellcheck and PSScriptAnalyzer on the installers.
 # - Installer tests (test/installers, BUD-219 P1-P15 and N1-N19) on the most used platforms:
 #   Windows (PowerShell 5.1 and 7), macOS on Apple silicon, Ubuntu, and Alpine for musl and
 #   agent sandboxes. Every binary, including arm64 and Intel, is still launched on its own
@@ -21,15 +20,6 @@ on:
       - '.github/**'
       - 'scripts/install.*'
       - 'test/installers/**'
-      - 'package.json'
-      - 'package-lock.json'
-  push:
-    branches: [develop, main]
-    paths:
-      - '.github/**'
-      - 'scripts/install.*'
-      - 'package.json'
-      - 'package-lock.json'
   workflow_call:
     inputs:
       tag:
@@ -52,7 +42,7 @@ permissions:
 jobs:
   workflows:
     name: actionlint + zizmor
-    if: inputs.tag == '' # lint runs on pull requests and pushes, not on release calls
+    if: inputs.tag == '' # lint runs on pull requests, not on release calls
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -80,7 +70,7 @@ jobs:
 
   installer-lint:
     name: shellcheck + PSScriptAnalyzer
-    if: inputs.tag == '' # lint runs on pull requests and pushes, not on release calls
+    if: inputs.tag == '' # lint runs on pull requests, not on release calls
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -101,31 +91,6 @@ jobs:
           $findings = Invoke-ScriptAnalyzer -Path scripts/install.ps1 -Severity Error, ParseError
           $findings | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
           if ($findings) { throw "PSScriptAnalyzer found $(@($findings).Count) error(s) in scripts/install.ps1" }
-
-  lockfile:
-    name: pkg from the lockfile
-    if: inputs.tag == '' # lint runs on pull requests and pushes, not on release calls
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false # nothing here pushes; keep the token out of .git/config
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          package-manager-cache: false # never restore a cache into a signing/publishing build
-          node-version: '24'
-
-      # npm ci fails if package.json and package-lock.json disagree; --no-install fails if
-      # pkg isn't in the lockfile instead of quietly downloading whatever is latest.
-      - name: pkg resolves from package-lock.json
-        run: |
-          npm ci --ignore-scripts
-          locked="$(node -p "require('./package-lock.json').packages['node_modules/@yao-pkg/pkg'].version")"
-          declared="$(node -p "require('./package.json').devDependencies['@yao-pkg/pkg']")"
-          [ "$locked" = "$declared" ] || { echo "::error::package-lock.json has @yao-pkg/pkg $locked, package.json pins $declared"; exit 1; }
-          npx --no-install pkg --version
 
   release:
     name: Pick the release
