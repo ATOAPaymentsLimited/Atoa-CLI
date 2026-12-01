@@ -107,7 +107,7 @@ jobs:
               | grep -qE '^(scripts/install\.|test/installers/|\.github/workflows/checks\.yml$)' || exit 0
             TAG="$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '[.[] | select(.draft | not)
               | select(any(.assets[]; .name == "SHA256SUMS.asc") and any(.assets[]; .name == "install.sh"))][0].tag_name // empty')"
-            [ -n "$TAG" ] || { echo "::error::No published release with SHA256SUMS.asc and install.sh to test against. Push an rc tag first."; exit 1; }
+            [ -n "$TAG" ] || { echo "::error::No published release with SHA256SUMS.asc and install.sh to test against. Push a release/** branch first to publish a prerelease."; exit 1; }
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
