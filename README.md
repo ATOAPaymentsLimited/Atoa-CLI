@@ -803,22 +803,38 @@ Remove-Item -Recurse "$env:LOCALAPPDATA\Atoa\bin"
 
 ## Releasing (maintainers)
 
-1. Bump `version` in `package.json` through a pull request into `develop`.
-2. Push an annotated tag on a commit that is already on `main` or `develop`; the tag message
-   becomes the release notes:
+What each push builds (the `binaries` workflow):
 
-   ```bash
-   git tag -a v0.4.0 -F notes.md <merged-commit> && git push origin v0.4.0
-   ```
+| Push | Result |
+|---|---|
+| `develop` | Signed binaries as workflow artifacts (30 days); hand them to QA from the run page |
+| `release/**`, `hotfix/**` | Also a GitHub prerelease `v<version>-rc.<run number>` for UAT; never `latest`, never on `cli.atoa.me` |
+| `main` | The release `v<package.json version>`, then `cli.atoa.me`, alongside the npm publish. Skipped if that version is already released |
 
-   Use `v0.4.0-rc.1`, `-rc.2`, … for a rehearsal: it is published as a prerelease and never
-   becomes `latest`.
-3. The `binaries` workflow builds, signs and verifies the five binaries, publishes the GitHub
-   Release, then uploads it to `cli.atoa.me/v<version>/` and, for the highest stable version,
-   `cli.atoa.me/latest/`.
+To point a build at dev or UAT, set `ATOA_BASE_URL` (and `ATOA_DASHBOARD_URL`) when running it.
+Prereleases are not on `cli.atoa.me`; install one from GitHub:
 
-Never create a release or upload assets in the GitHub UI. Published releases are immutable, so a version
-or rc number can't be reused: fix forward with the next one.
+```bash
+curl -fsSL https://github.com/ATOAPaymentsLimited/Atoa-CLI/releases/download/v0.4.0-rc.<n>/install.sh \
+  | ATOA_DOWNLOAD_URL=https://github.com/ATOAPaymentsLimited/Atoa-CLI/releases/download sh
+```
+
+```powershell
+$env:ATOA_DOWNLOAD_URL = 'https://github.com/ATOAPaymentsLimited/Atoa-CLI/releases/download'
+irm https://github.com/ATOAPaymentsLimited/Atoa-CLI/releases/download/v0.4.0-rc.<n>/install.ps1 | iex
+```
+
+To release:
+
+1. Bump `version` in `package.json` through a pull request into `develop`, then take it through
+   `release/**` to `main` as usual.
+2. The merge to `main` releases it: the workflow builds, signs and verifies the five binaries,
+   publishes the GitHub Release `v<version>` (tag and generated notes included), then uploads it
+   to `cli.atoa.me/v<version>/` and, for the highest version, `cli.atoa.me/latest/`.
+
+Never push a `v*` tag, create a release or upload assets by hand: a hand-pushed tag makes `main`
+skip that version. Published releases are immutable, so a version can't be reused: fix forward
+with the next one.
 
 ---
 
