@@ -1,0 +1,205 @@
+# Checks for everything that controls a release and what customers run to install it.
+# - Lint (pull requests that touch the workflows or installers): actionlint and zizmor on
+#   the workflows, shellcheck and PSScriptAnalyzer on the installers.
+# - Installer tests (test/installers, BUD-219 P1-P15 and N1-N19) on the most used platforms:
+#   Windows (PowerShell 5.1 and 7), macOS on Apple silicon, Ubuntu, and Alpine (a container
+#   on the Ubuntu runner) for musl and agent sandboxes. Every binary, including arm64 and Intel, is still launched on its own
+#   runner by the smoke test in binaries.yml.
+#   - Pull requests that change an installer or its tests: the changed installers against a
+#     localhost copy of the newest release with signed checksums and installers (rc included).
+#   - After a release (binaries.yml calls this with its tag): that release's own installers
+#     and assets. P1-P6 install from base-url (cli.atoa.me) when given; every other case,
+#     including the tampered N sets, runs against fixtures built from the release's files.
+#   Each leg lists the cases it must run (REQUIRE / -Require); a skipped required case fails.
+
+name: Checks
+
+on:
+  pull_request:
+    paths:
+      - '.github/**'
+      - 'scripts/install.*'
+      - 'test/installers/**'
+  workflow_call:
+    inputs:
+      tag:
+        description: Release to test
+        required: true
+        type: string
+      base-url:
+        description: Where P1-P6 install from; empty means the localhost copy of the release
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+# Every action below is pinned to a full commit SHA (the version is in the trailing comment),
+# and the lint and container images to a digest. A tag can be moved by whoever controls that
+# repo, so only the exact reviewed code may run. To update one, bump the SHA (or digest) and
+# its version comment together, by hand.
+jobs:
+  lint:
+    name: Lint workflows and installers
+    if: inputs.tag == '' # lint runs on pull requests, not on release calls
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+
+      # actionlint 1.7.12 predates GitHub's `uses: $/...` same-repository syntax (July 2026)
+      # and reports it as a malformed reusable workflow call. Only that message is ignored;
+      # drop the -ignore once a newer actionlint understands `$/`.
+      - name: actionlint
+        # rhysd/actionlint 1.7.12
+        run: >
+          docker run --rm -v "$PWD:/repo" -w /repo
+          rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          -color
+          -ignore 'reusable workflow call "\$/\.github/workflows/[^"]+" at "uses" is not following the format'
+
+      - name: zizmor
+        # zizmorcore/zizmor 1.33.1
+        run: >
+          docker run --rm -v "$PWD:/repo" -w /repo
+          ghcr.io/zizmorcore/zizmor@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516
+          --offline --no-progress --format github .github/workflows
+
+      - name: shellcheck install.sh
+        run: shellcheck scripts/install.sh
+
+      # Errors fail the job. The Write-Host warnings are deliberate: the installer
+      # prints to the host so nothing it says ends up in the caller's pipeline.
+      - name: PSScriptAnalyzer install.ps1
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.22.0 -Scope CurrentUser -Force
+          $findings = Invoke-ScriptAnalyzer -Path scripts/install.ps1 -Severity Error, ParseError
+          $findings | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
+          if ($findings) { throw "PSScriptAnalyzer found $(@($findings).Count) error(s) in scripts/install.ps1" }
+
+  release:
+    name: Pick the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # list the pull request's changed files
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+    steps:
+      # Release calls test their own tag. Pull requests test the newest published release
+      # with signed checksums and installers, and only when they change an installer, its
+      # tests or this workflow; anything else (e.g. a dependency bump) skips the matrix.
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ -z "$TAG" ]; then
+            [ -n "$PR" ] || exit 0
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename' \
+              | grep -qE '^(scripts/install\.|test/installers/|\.github/workflows/checks\.yml$)' || exit 0
+            TAG="$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq '[.[] | select(.draft | not)
+              | select(any(.assets[]; .name == "SHA256SUMS.asc") and any(.assets[]; .name == "install.sh"))][0].tag_name // empty')"
+            [ -n "$TAG" ] || { echo "::error::No published release with SHA256SUMS.asc and install.sh to test against. Push an rc tag first."; exit 1; }
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  native:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    name: ${{ matrix.os }} ${{ matrix.shell }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      attestations: read # P7: gh attestation verify on the installed binary
+    strategy:
+      fail-fast: false
+      matrix:
+        # shell: the PowerShell that runs install.ps1. run-cases.sh runs install.sh under
+        # every installed shell (zsh, bash, fish, sh) itself.
+        include:
+          - { os: windows-latest, shell: powershell, asset: atoa-windows-x64.zip }
+          - { os: windows-latest, shell: pwsh, asset: atoa-windows-x64.zip }
+          - { os: macos-latest, asset: atoa-darwin-arm64.tar.gz }
+          - { os: ubuntu-latest, asset: atoa-linux-x64.tar.gz }
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      BASE_URL: ${{ inputs.base-url }}
+      ASSET: ${{ matrix.asset }}
+      CASE_SHELL: ${{ matrix.shell }}
+      FROM_PR: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+
+      # A pull request tests its own installers; a release run tests the ones it published.
+      - name: Build fixtures
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$RUNNER_OS" = macOS ] && ! command -v gpg > /dev/null; then brew install --quiet gnupg; fi
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/release" \
+            -p "$ASSET" -p 'SHA256SUMS*' -p atoa-release-signing-key.asc -p 'install.*'
+          if [ "$FROM_PR" = true ]; then
+            sh test/installers/make-fixtures.sh "$TAG" "$RUNNER_TEMP/release" "$RUNNER_TEMP/fixtures" scripts
+          else
+            sh test/installers/make-fixtures.sh "$TAG" "$RUNNER_TEMP/release" "$RUNNER_TEMP/fixtures"
+          fi
+
+      # Serves the fixtures on 127.0.0.1, the only plain-HTTP address the installers accept.
+      # It keeps running for the rest of the job; the runner stops it at the end.
+      - name: Start the fixture server
+        if: runner.os != 'Windows'
+        run: |
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/fixtures" > /dev/null 2>&1 &
+          for _ in 1 2 3 4 5 6 7 8 9 10; do curl -fsS -o /dev/null http://127.0.0.1:8080/second-version && break; sleep 1; done
+
+      - name: Run install.sh cases
+        if: runner.os != 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }} # P7
+          REQUIRE: all
+          FIXTURES: http://127.0.0.1:8080
+        run: BASE="$BASE_URL" sh test/installers/run-cases.sh
+
+      # Alpine (musl, BusyBox ash; common in agent sandboxes) on the Ubuntu runner.
+      # --network host reaches the fixture server; LINUX_IMMUTABLE lets root mark the
+      # existing install immutable for N13. Everything except P7 (no gh or token in the
+      # container) and N8 (macOS only) is required.
+      - name: Run install.sh cases in alpine:latest
+        if: runner.os == 'Linux'
+        env:
+          IMAGE: alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf # alpine:latest
+          REQUIRE: P1 P2 P3 P4 P5 P6 P11 P12 P13 P14 P15 N1 N2 N3 N4 N9 N10 N11 N12 N13 N16 N18 N19
+        run: |
+          docker run --rm --network host --cap-add LINUX_IMMUTABLE -v "$PWD/test/installers:/tests:ro" \
+            -e TAG -e REQUIRE -e FIXTURES=http://127.0.0.1:8080 -e BASE="$BASE_URL" "$IMAGE" \
+            sh -c 'apk add -q curl gnupg e2fsprogs-extra && sh /tests/run-cases.sh'
+
+      - name: Run install.ps1 cases
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }} # P7
+        run: |
+          $fixtureDir = Join-Path $env:RUNNER_TEMP 'fixtures'
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8080', '--bind', '127.0.0.1', '--directory', $fixtureDir -PassThru -WindowStyle Hidden
+          try {
+            $fixtures = 'http://127.0.0.1:8080'
+            foreach ($attempt in 1..10) {
+              try { Invoke-WebRequest "$fixtures/second-version" -UseBasicParsing | Out-Null; break } catch { Start-Sleep -Seconds 1 }
+            }
+            & test/installers/run-cases.ps1 -Fixtures $fixtures -FixtureDir $fixtureDir -Tag $env:TAG -Base $env:BASE_URL -Shell $env:CASE_SHELL -Require all
+          } finally {
+            Stop-Process -Id $server.Id -Force
+          }

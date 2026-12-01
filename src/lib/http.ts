@@ -8,14 +8,13 @@ import {redactAuthHeader} from "./auth";
 import {V1_ROUTES} from "./v1-routes";
 import type {JwtTokens} from "./secrets-store";
 import {lockLog} from "./secrets-store";
-import packageJson from "../../package.json";
+import {version as CLI_VERSION} from "../../package.json";
 
 export {assertTlsHardenedEnv} from "./bootstrap";
 export type {JwtTokens};
 
 const TLS_CIPHERS = ["TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256", "TLS_AES_128_GCM_SHA256"].join(":");
 
-const CLI_VERSION = packageJson.version;
 // User-Agent identifies CLI version + runtime to support diagnostics.
 const USER_AGENT = `atoa-cli/${CLI_VERSION} (node ${process.version}; ${process.platform}-${process.arch})`;
 

@@ -1,6 +1,6 @@
 {
   "name": "@atoapayments/atoa-cli",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "First-party CLI for the Atoa payment API.",
   "license": "MIT",
   "private": false,
@@ -14,9 +14,6 @@
   ],
   "engines": {
     "node": ">=20"
-  },
-  "pkg": {
-    "scripts": "dist/**/*.js"
   },
   "scripts": {
     "build": "npm run gen:logo && tsup",
@@ -38,14 +35,15 @@
     "@inquirer/prompts": "^8.4.3",
     "citty": "^0.2.2",
     "cli-table3": "^0.6.5",
-    "js-yaml": "^4.1.0",
-    "undici": "^6.19.0"
+    "js-yaml": "^4.3.2",
+    "undici": "^6.29.1"
   },
   "devDependencies": {
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^20.10.0",
     "@typescript-eslint/eslint-plugin": "^7.18.0",
     "@typescript-eslint/parser": "^7.18.0",
+    "@yao-pkg/pkg": "6.26.1",
     "eslint": "^8.57.0",
     "eslint-config-prettier": "^9.1.0",
     "eslint-plugin-prettier": "^5.2.1",

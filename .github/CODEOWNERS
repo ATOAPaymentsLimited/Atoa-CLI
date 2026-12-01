@@ -1,0 +1,22 @@
+# Changes to the release pipeline, signing config, installers, release key, dependencies
+# and build config need a release maintainer's review. Application code (src/) follows
+# the normal review rules.
+# Enforced by the branch rulesets on main, develop, release/** and hotfix/**.
+
+# Release pipeline, signing config and dependency updates
+/.github/                              @ATOAPaymentsLimited/atoa-cli-release-maintainers
+
+# Installers customers pipe into a shell, the release signing key, bundle checks
+/scripts/install.sh                    @ATOAPaymentsLimited/atoa-cli-release-maintainers
+/scripts/install.ps1                   @ATOAPaymentsLimited/atoa-cli-release-maintainers
+/scripts/atoa-release-signing-key.asc  @ATOAPaymentsLimited/atoa-cli-release-maintainers
+/scripts/scan-bundle.mjs               @ATOAPaymentsLimited/atoa-cli-release-maintainers
+/test/installers/                      @ATOAPaymentsLimited/atoa-cli-release-maintainers
+
+# What is bundled into the binary
+/package.json                          @ATOAPaymentsLimited/atoa-cli-release-maintainers
+/package-lock.json                     @ATOAPaymentsLimited/atoa-cli-release-maintainers
+/tsup.config.ts                        @ATOAPaymentsLimited/atoa-cli-release-maintainers
+/bin/                                  @ATOAPaymentsLimited/atoa-cli-release-maintainers
+
+/SECURITY.md                           @ATOAPaymentsLimited/atoa-cli-release-maintainers
