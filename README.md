@@ -806,7 +806,7 @@ What each push builds (the `binaries` workflow):
 |---|---|
 | `develop` | Signed binaries as workflow artifacts (30 days); hand them to QA from the run page |
 | `release/**`, `hotfix/**` | Also a GitHub prerelease `v<version>-rc.<run number>` for UAT; never `latest`, never on `cli.atoa.me` |
-| `v<version>` tag on `main` | The release, then `cli.atoa.me` |
+| `main` | The release `v<package.json version>`, then `cli.atoa.me`, alongside the npm publish. Skipped if that version is already released |
 
 To point a build at dev or UAT, set `ATOA_BASE_URL` (and `ATOA_DASHBOARD_URL`) when running it.
 Prereleases are not on `cli.atoa.me`; install one from GitHub:
@@ -825,18 +825,13 @@ To release:
 
 1. Bump `version` in `package.json` through a pull request into `develop`, then take it through
    `release/**` to `main` as usual.
-2. Push an annotated tag on the merge commit on `main`; the tag message becomes the release notes:
+2. The merge to `main` releases it: the workflow builds, signs and verifies the five binaries,
+   publishes the GitHub Release `v<version>` (tag and generated notes included), then uploads it
+   to `cli.atoa.me/v<version>/` and, for the highest version, `cli.atoa.me/latest/`.
 
-   ```bash
-   git tag -a v0.4.0 -F notes.md <commit-on-main> && git push origin v0.4.0
-   ```
-
-3. The workflow builds, signs and verifies the five binaries, publishes the GitHub Release, then
-   uploads it to `cli.atoa.me/v<version>/` and, for the highest version, `cli.atoa.me/latest/`.
-
-The tag must be exactly `v<package.json version>` and on `main`; anything else fails. Never create
-a release or upload assets in the GitHub UI. Published releases are immutable, so a version can't
-be reused: fix forward with the next one.
+Never push a `v*` tag, create a release or upload assets by hand: a hand-pushed tag makes `main`
+skip that version. Published releases are immutable, so a version can't be reused: fix forward
+with the next one.
 
 ---
 

@@ -1,24 +1,26 @@
 # Standalone `atoa` binaries (no Node.js needed) for Windows, macOS and Linux.
 #
-# Every run builds, signs and smoke-tests every binary and uploads it compressed
+# Builds, signs and smoke-tests every binary and uploads it compressed
 # (atoa-<os>-<arch>.tar.gz, Windows .zip) as a 30-day workflow artifact. Then:
 #   develop                 -> artifacts only (devs hand builds to QA from the run page)
 #   release/**, hotfix/**   -> also a GitHub prerelease v<version>-rc.<run number>, for
 #                              UAT; never "latest", never on cli.atoa.me
-#   v1.2.3 tag on main      -> the release: GitHub Release, then cli.atoa.me
+#   main                    -> the release v<package.json version>: GitHub Release, then
+#                              cli.atoa.me. Ships together with the npm publish
+#                              (release.yml). Skipped, build included, when that version is
+#                              already released (e.g. a merge without a version bump).
 #
 # The `release` job attaches the archives, the two installers (stamped with the tag), a
 # GPG-signed SHA256SUMS and the GPG public key to a DRAFT GitHub Release, records build
-# provenance, and only then publishes it. For a release tag, `publish-downloads` then
-# serves it from cli.atoa.me (S3 + CloudFront), where scripts/install.sh and
-# scripts/install.ps1 download from:
+# provenance, and only then publishes it; publishing creates the tag on the built
+# commit, with GitHub's generated notes. For main, `publish-downloads` then serves it
+# from cli.atoa.me (S3 + CloudFront), where scripts/install.sh and scripts/install.ps1
+# download from:
 #   https://cli.atoa.me/v1.2.3/<file>   write-once, every release
 #   https://cli.atoa.me/latest/<file>   the highest release, plus latest/VERSION
 #
-# To release, push the tag; don't create the release in the GitHub UI (a UI
-# release is public before its binaries exist). An annotated tag's message
-# becomes the release notes; a lightweight tag gets GitHub's generated notes.
-#   git tag -a v1.2.3 -F notes.md <sha on main> && git push origin v1.2.3
+# Never create a release or push a v* tag by hand: a UI release is public before its
+# binaries exist, and a hand-pushed tag makes main skip that version.
 #
 # A run that fails before "Publish release" can be re-run ("Re-run failed jobs"). Once
 # published, a release is immutable: fix forward with the next version (a prerelease
@@ -29,11 +31,10 @@ name: Binaries
 on:
   push:
     branches:
+      - main
       - develop
       - 'release/**'
       - 'hotfix/**'
-    tags:
-      - 'v*.*.*'
 
 permissions:
   contents: read
@@ -54,7 +55,53 @@ env:
 # these jobs can reach our signing and publishing secrets, so only the exact reviewed code
 # may run. To update one, bump the SHA and its version comment together, by hand.
 jobs:
+  # Names what this push releases, before any runner is spent on building:
+  #   main                  v<package.json version>, unless that tag already exists
+  #   release/**, hotfix/** v<package.json version>-rc.<run number>: unique per run, and
+  #                         it sorts after earlier prereleases of the same version
+  #   develop               nothing
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.name.outputs.tag }}
+      release: ${{ steps.name.outputs.release }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+
+      - name: Name the release
+        id: name
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          case "$GITHUB_REF" in
+            refs/heads/main)
+              tag="v$version"
+              if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > /dev/null 2>&1; then
+                echo "::notice::$tag is already released; bump package.json to release again"
+                release=false
+              else
+                release=true
+              fi
+              ;;
+            refs/heads/release/* | refs/heads/hotfix/*)
+              tag="v$version-rc.$GITHUB_RUN_NUMBER"
+              release=true
+              ;;
+            *)
+              tag=""
+              release=false
+              ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
+    if: github.ref != 'refs/heads/main' || needs.version.outputs.release == 'true'
     name: build (${{ matrix.asset }})
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -75,32 +122,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false # nothing here pushes; keep the token out of .git/config
-          # Tag runs need the branch history for the ancestry check below.
-          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           package-manager-cache: false # never restore a cache into a signing/publishing build
           node-version: '24'
-
-      # The binary reports package.json's version, so a release tag must be exactly
-      # v<that version>. The tagged commit must already be on main, so a release (and
-      # cli.atoa.me) only ever gets merged, released code; prereleases come from
-      # release/** and hotfix/** pushes, never from a tag. (Keeping the signing keys away
-      # from unmerged code is the job of the release-signing environment and the tag
-      # ruleset, not this check.)
-      - name: Check release tag
-        if: github.ref_type == 'tag'
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version (expected v$version)"
-            exit 1
-          fi
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::Tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main. Tag a commit on main."
-            exit 1
-          fi
 
       - run: npm ci
 
@@ -272,8 +298,8 @@ jobs:
           retention-days: 30
 
   release:
-    needs: build
-    if: github.ref_type == 'tag' || startsWith(github.ref, 'refs/heads/release/') || startsWith(github.ref, 'refs/heads/hotfix/')
+    needs: [version, build]
+    if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     environment: UAT # GPG_PRIVATE_KEY / GPG_KEY_ID live in this environment
     permissions:
@@ -281,29 +307,15 @@ jobs:
       id-token: write # build provenance
       attestations: write # build provenance
     outputs:
-      tag: ${{ steps.name.outputs.tag }}
       latest: ${{ steps.publish.outputs.latest }}
     env:
       GH_TOKEN: ${{ github.token }}
-      PRERELEASE: ${{ github.ref_type != 'tag' }}
+      TAG: ${{ needs.version.outputs.tag }}
+      PRERELEASE: ${{ github.ref != 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false # nothing here pushes; keep the token out of .git/config
-
-      # A release tag names itself. A release/** or hotfix/** push gets
-      # v<package.json version>-rc.<run number>: unique per run, and it sorts after
-      # earlier prereleases of the same version.
-      - name: Name the release
-        id: name
-        run: |
-          if [ "$PRERELEASE" = true ]; then
-            TAG="v$(node -p "require('./package.json').version")-rc.$GITHUB_RUN_NUMBER"
-          else
-            TAG="$GITHUB_REF_NAME"
-          fi
-          echo "TAG=$TAG" >> "$GITHUB_ENV"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -376,29 +388,14 @@ jobs:
               || { echo "::error::$f failed build-provenance verification"; exit 1; }
           done
 
-      # A prerelease's tag is created on the built commit when it is published. For a
-      # release tag, the default checkout can leave an annotated tag lightweight locally,
-      # so fetch the real tag object (needed to tell them apart and for --notes-from-tag).
+      # The tag doesn't exist yet: publishing the draft creates it on the built commit.
+      # A re-run finds its own draft and replaces the assets.
       - name: Attach assets to draft release
         run: |
-          if [ "$PRERELEASE" = true ]; then
-            if gh release view "$TAG" > /dev/null 2>&1; then
-              gh release upload "$TAG" out/* --clobber
-            else
-              gh release create "$TAG" out/* --draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes
-            fi
-            exit 0
-          fi
-          git fetch --force --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
-          tagged="$(git rev-parse "refs/tags/$TAG^{commit}")"
-          [ "$tagged" = "$GITHUB_SHA" ] \
-            || { echo "::error::Tag $TAG moved to $tagged during the run; the binaries were built from $GITHUB_SHA"; exit 1; }
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" out/* --clobber
-          elif [ "$(git cat-file -t "refs/tags/$TAG")" = "tag" ]; then
-            gh release create "$TAG" out/* --draft --verify-tag --title "$TAG" --notes-from-tag
           else
-            gh release create "$TAG" out/* --draft --verify-tag --title "$TAG" --generate-notes
+            gh release create "$TAG" out/* --draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes
           fi
 
       # "latest" only moves forward: a hotfix on an older line stays out of the way.
@@ -432,11 +429,11 @@ jobs:
   # the latest stable version, https://cli.atoa.me/latest/. The files are pulled back
   # from the published (immutable, already attestation-verified) GitHub Release and
   # checked against SHA256SUMS before upload.
-  # Only release tags (which must be on main) reach cli.atoa.me; branch prereleases never
-  # do. Skipped if the CLI_DOWNLOADS_* repository variables are not configured.
+  # Only releases from main reach cli.atoa.me; branch prereleases never do. Skipped if
+  # the CLI_DOWNLOADS_* repository variables are not configured.
   publish-downloads:
-    needs: release
-    if: github.ref_type == 'tag' && vars.CLI_DOWNLOADS_BUCKET != ''
+    needs: [version, release]
+    if: github.ref == 'refs/heads/main' && vars.CLI_DOWNLOADS_BUCKET != ''
     runs-on: ubuntu-latest
     environment: release-signing # the AWS role only trusts this environment
     # One release at a time writes cli.atoa.me, so two tags pushed together can't race on latest/.
@@ -448,7 +445,7 @@ jobs:
       id-token: write # assume the AWS role through OIDC
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ needs.version.outputs.tag }}
       IS_LATEST: ${{ needs.release.outputs.latest }}
       BUCKET: ${{ vars.CLI_DOWNLOADS_BUCKET }}
       DISTRIBUTION_ID: ${{ vars.CLI_DOWNLOADS_DISTRIBUTION_ID }}
@@ -531,7 +528,7 @@ jobs:
 
   # Runs the installer cases against the release just published (checks.yml skips its lint jobs here).
   installer-tests:
-    needs: [release, publish-downloads]
+    needs: [version, release, publish-downloads]
     if: ${{ !cancelled() && needs.release.result == 'success' && needs.publish-downloads.result != 'failure' }}
     permissions:
       contents: read
@@ -539,5 +536,5 @@ jobs:
       pull-requests: read # checks.yml asks for it; only used on pull requests
     uses: $/.github/workflows/checks.yml # $/ = this repo at the running commit
     with:
-      tag: ${{ needs.release.outputs.tag }}
+      tag: ${{ needs.version.outputs.tag }}
       base-url: ${{ needs.publish-downloads.result == 'success' && 'https://cli.atoa.me' || '' }}
