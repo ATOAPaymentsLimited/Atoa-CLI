@@ -14,11 +14,92 @@ atoa webhooks trigger PAYMENTS_STATUS       # fire a fake event at your sandbox 
 
 ## Install
 
+One command, no Node.js needed. It downloads the signed standalone binary for your OS and CPU,
+verifies its checksum, puts `atoa` on your PATH, and upgrades in place when re-run.
+
+**macOS / Linux**
+
+```bash
+curl -fsSL https://cli.atoa.me/latest/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://cli.atoa.me/latest/install.ps1 | iex
+```
+
+**A specific version.** Every release has its own folder, and its installer installs that
+version:
+
+```bash
+curl -fsSL https://cli.atoa.me/v0.4.0/install.sh | sh
+```
+
+```powershell
+irm https://cli.atoa.me/v0.4.0/install.ps1 | iex
+```
+
+Or pass a version to the latest installer:
+
+```bash
+curl -fsSL https://cli.atoa.me/latest/install.sh | sh -s -- --version 0.4.0
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://cli.atoa.me/latest/install.ps1))) -Version 0.4.0
+```
+
+Each release's files are at `https://cli.atoa.me/v<version>/` (and the latest at
+`https://cli.atoa.me/latest/`): the installers, the archives, `SHA256SUMS`, `SHA256SUMS.asc` and
+the release key. The same files are attached to the
+[GitHub Release](https://github.com/ATOAPaymentsLimited/Atoa-CLI/releases).
+
+Binaries ship for Windows x64, macOS (Apple silicon and Intel) and Linux x64/arm64, including
+Alpine, as a 25–37 MB download (`atoa-<os>-<arch>.tar.gz`, or `atoa-windows-x64.zip`) that
+unpacks to a single `atoa` / `atoa.exe`. They are code-signed (Authenticode on Windows, Developer
+ID and notarized on macOS), and every release carries a GPG-signed `SHA256SUMS` and GitHub build
+provenance for both the download and the binary inside it
+(`gh attestation verify <file> -R ATOAPaymentsLimited/Atoa-CLI --signer-workflow ATOAPaymentsLimited/Atoa-CLI/.github/workflows/binaries.yml`). Import the release key
+(`atoa-release-signing-key.asc`, attached to every release, fingerprint
+`CD41 B3FD 0E27 808C AF7D 7BDF 5C3C BA69 5F1B E613`) with `gpg --import` and `install.sh` then
+refuses any download that isn't signed by it.
+
+The installers download over HTTPS only and check everything before installing: the checksum,
+the GPG signature (once you've imported the key), and the OS signature: on macOS, a valid code
+signature from Atoa's Team ID `93322BSZUH`; on Windows, a valid Authenticode signature from
+`O=Atoa Payments Limited`. macOS needs 13.5 (Ventura) or later.
+
+**Verify the installer before you run it.** Download it, check its build provenance, then run
+the file you checked:
+
+```bash
+curl -fsSLO https://cli.atoa.me/latest/install.sh
+gh attestation verify install.sh -R ATOAPaymentsLimited/Atoa-CLI --signer-workflow ATOAPaymentsLimited/Atoa-CLI/.github/workflows/binaries.yml
+sh install.sh
+```
+
+```powershell
+irm https://cli.atoa.me/latest/install.ps1 -OutFile install.ps1
+gh attestation verify install.ps1 -R ATOAPaymentsLimited/Atoa-CLI --signer-workflow ATOAPaymentsLimited/Atoa-CLI/.github/workflows/binaries.yml
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+The installers are non-interactive, so they work in CI and for AI agents. Optional environment
+variables:
+
+| Variable | Effect |
+|---|---|
+| `ATOA_VERSION` | Install a specific version (e.g. `0.4.0`). `--version` / `-Version` take precedence. |
+| `ATOA_INSTALL_DIR` | Install somewhere else. Default: `/usr/local/bin` or `~/.local/bin`; `%LOCALAPPDATA%\Atoa\bin` on Windows. |
+| `ATOA_NO_MODIFY_PATH` | Set to `1` to leave shell startup files and the User PATH untouched. |
+| `ATOA_DOWNLOAD_URL` | Download from an HTTPS mirror laid out like `cli.atoa.me`. GitHub Releases works with a version set: `https://github.com/ATOAPaymentsLimited/Atoa-CLI/releases/download`. |
+
+**With npm** (requires Node.js 20 or later):
+
 ```bash
 npm install -g @atoapayments/atoa-cli
 ```
-
-**Requires Node.js 20 or later** (`node --version`).
 
 Verify:
 
@@ -662,6 +743,25 @@ The file got corrupted. Recover with:
 atoa reset --yes && atoa login
 ```
 
+### `another atoa … comes first on your PATH` (installer)
+An older install, usually the npm package, runs instead of the new binary. Remove it with
+`npm uninstall -g @atoapayments/atoa-cli`, or put the install directory first on your PATH. Your
+logins in `~/.atoa/auth` carry over either way.
+
+### Installer can't download behind a proxy
+`install.sh` uses curl or wget, which read `HTTPS_PROXY` / `https_proxy`. `install.ps1` uses the
+Windows proxy settings; for a proxy that needs your Windows login, run this first in the same
+session:
+
+```powershell
+[Net.WebRequest]::DefaultWebProxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials
+```
+
+### `PowerShell is in ConstrainedLanguage mode` (installer)
+Your organisation's policy (AppLocker or WDAC) blocks the installer. Follow the manual steps it
+prints (download the zip and `SHA256SUMS`, check `Get-FileHash`, unzip `atoa.exe` onto your PATH),
+ask IT to allow it, or install with npm.
+
 ---
 
 ## Documentation
@@ -678,8 +778,44 @@ atoa reset --yes && atoa login
 atoa reset --yes                     # wipe local profiles + tokens (local only)
 atoa reset --revoke --yes            # also revoke server-side keys (best-effort)
 atoa reset --dryRun                  # preview what would be cleared without touching state
-npm uninstall -g @atoapayments/atoa-cli   # remove the binary
+npm uninstall -g @atoapayments/atoa-cli   # remove an npm install
 ```
+
+To remove a binary installed by the installer, delete it and the PATH line the installer added
+(marked `# Added by the Atoa CLI installer` in `~/.zshrc`, `~/.bashrc`, `~/.bash_profile`,
+`~/.profile` or fish's `config.fish`):
+
+```bash
+rm "$(command -v atoa)"
+```
+
+On Windows, delete the folder and remove it from your User PATH (Settings → System → About →
+Advanced system settings → Environment Variables):
+
+```powershell
+Remove-Item -Recurse "$env:LOCALAPPDATA\Atoa\bin"
+```
+
+---
+
+## Releasing (maintainers)
+
+1. Bump `version` in `package.json` through a pull request into `develop`.
+2. Push an annotated tag on a commit that is already on `main` or `develop`; the tag message
+   becomes the release notes:
+
+   ```bash
+   git tag -a v0.4.0 -F notes.md <merged-commit> && git push origin v0.4.0
+   ```
+
+   Use `v0.4.0-rc.1`, `-rc.2`, … for a rehearsal: it is published as a prerelease and never
+   becomes `latest`.
+3. The `binaries` workflow builds, signs and verifies the five binaries, publishes the GitHub
+   Release, then uploads it to `cli.atoa.me/v<version>/` and, for the highest stable version,
+   `cli.atoa.me/latest/`.
+
+Never create a release or upload assets in the GitHub UI. Published releases are immutable, so a version
+or rc number can't be reused: fix forward with the next one.
 
 ---
 
