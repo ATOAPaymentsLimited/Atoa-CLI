@@ -301,7 +301,7 @@ jobs:
     needs: [version, build]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
-    environment: UAT # GPG_PRIVATE_KEY / GPG_KEY_ID live in this environment
+    environment: PROD # GPG_PRIVATE_KEY / GPG_KEY_ID (production release key) live here; main, release/** and hotfix/** only
     permissions:
       contents: write # create and publish the GitHub Release
       id-token: write # build provenance
