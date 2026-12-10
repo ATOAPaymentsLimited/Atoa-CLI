@@ -62,7 +62,7 @@ ID and notarized on macOS), and every release carries a GPG-signed `SHA256SUMS` 
 provenance for both the download and the binary inside it
 (`gh attestation verify <file> -R ATOAPaymentsLimited/Atoa-CLI --signer-workflow ATOAPaymentsLimited/Atoa-CLI/.github/workflows/binaries.yml`). Import the release key
 (`atoa-release-signing-key.asc`, attached to every release, fingerprint
-`CD41 B3FD 0E27 808C AF7D 7BDF 5C3C BA69 5F1B E613`) with `gpg --import` and `install.sh` then
+`DE54 9E33 8BA7 8373 A461 8A01 AD3E BCC2 5B8E DD16`) with `gpg --import` and `install.sh` then
 refuses any download that isn't signed by it.
 
 The installers download over HTTPS only and check everything before installing: the checksum,

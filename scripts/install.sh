@@ -29,7 +29,7 @@ set -eu
 RELEASE_TAG="latest"
 # Who signs what this installer accepts. The release job checks these against the
 # key and certificates it actually signed with.
-ATOA_KEY_FPR="CD41B3FD0E27808CAF7D7BDF5C3CBA695F1BE613" # GPG key that signs SHA256SUMS
+ATOA_KEY_FPR="DE549E338BA78373A4618A01AD3EBCC25B8EDD16" # GPG key that signs SHA256SUMS
 ATOA_TEAM_ID="93322BSZUH"                             # Apple Developer ID team (macOS)
 MACOS_MIN="13.5"                                      # oldest macOS the embedded Node 24 runs on
 
