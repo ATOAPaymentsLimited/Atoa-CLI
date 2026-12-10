@@ -10,9 +10,13 @@ permissions:
   contents: write        # create the backmerge/* copy branch
   pull-requests: write
 
+# Every action and reusable workflow below is pinned to a full commit SHA (the version is
+# in the trailing comment). A tag like @v4 can be moved by whoever controls that repo, and
+# these jobs can reach our signing and publishing secrets, so only the exact reviewed code
+# may run. To update one, bump the SHA and its version comment together, by hand.
 jobs:
   backmerge_pr:
-    uses: ATOAPaymentsLimited/.github/.github/workflows/auto-backmerge.yaml@main
+    uses: ATOAPaymentsLimited/.github/.github/workflows/auto-backmerge.yaml@dd084bd087908590706a2586a6c1629a9cfab0b4 # main on 2026-11-30
     secrets:
       # named explicitly - `inherit` would pass this as BACKMERGE_PAT and the
       # reusable's `secrets.token` would silently fall back to github.token

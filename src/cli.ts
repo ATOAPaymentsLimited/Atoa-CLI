@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import {defineCommand, runMain} from "citty";
 import {t} from "./lib/i18n";
-import packageJson from "../package.json";
+import {version} from "../package.json";
 import {assertTlsHardenedEnv} from "./lib/bootstrap";
 import {printError} from "./lib/errors";
 import {handleCompletion, type CompletionShell} from "./lib/completion";
@@ -17,7 +17,7 @@ const main = defineCommand({
   meta: {
     name: "atoa",
     description: t("cmdRoot"),
-    version: packageJson.version
+    version
   },
   subCommands: {
     login: () => import("./commands/login").then((m) => m.default),

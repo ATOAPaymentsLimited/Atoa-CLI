@@ -73,7 +73,8 @@ describe("the agent guide stays in step with the CLI", () => {
       const mod = (await import(`../../src/commands/${g}`)) as {default: Cmd};
       await collectFlags(mod.default, real);
     }
-    const known = new Set([...real].map((f) => canonical(f)));
+    // Flags of other tools the guide quotes: `gh attestation verify --signer-workflow` (install section).
+    const known = new Set([...real, "signerWorkflow"].map((f) => canonical(f)));
 
     const doc = present.map((p) => readFileSync(p, "utf8")).join("\n");
     const used = [...new Set(doc.match(/--[a-zA-Z][\w-]*/g) ?? [])];
