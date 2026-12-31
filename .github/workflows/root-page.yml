@@ -1,0 +1,44 @@
+# Publishes the default root page of cli.atoa.me; releases are uploaded by binaries.yml.
+name: Root page
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 's3-root/**'
+      - '.github/workflows/root-page.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cli-root-page
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: vars.CLI_DOWNLOADS_BUCKET != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-signing # the AWS role only trusts this environment
+    permissions:
+      contents: read
+      id-token: write # assume the AWS role through OIDC
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # nothing here pushes; keep the token out of .git/config
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.CLI_DOWNLOADS_ROLE_ARN }}
+          aws-region: ${{ vars.CLI_DOWNLOADS_REGION }}
+
+      - name: Upload the root page
+        env:
+          BUCKET: ${{ vars.CLI_DOWNLOADS_BUCKET }}
+          DISTRIBUTION_ID: ${{ vars.CLI_DOWNLOADS_DISTRIBUTION_ID }}
+        run: |
+          aws s3 cp s3-root/index.html "s3://$BUCKET/index.html" \
+            --content-type "text/html" --cache-control "public, max-age=300"
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/" "/index.html"
