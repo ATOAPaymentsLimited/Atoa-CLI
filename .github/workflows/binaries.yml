@@ -529,7 +529,8 @@ jobs:
   # No `needs`: the root page of cli.atoa.me must not wait for a new release.
   publish-root-page:
     if: github.ref == 'refs/heads/main' && vars.CLI_DOWNLOADS_BUCKET != ''
-    runs-on: ubuntu-latest
+    runs-on:
+      group: UnitTestGroup
     timeout-minutes: 10
     environment: release-signing # the AWS role only trusts this environment
     permissions:
